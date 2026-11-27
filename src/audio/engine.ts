@@ -3,6 +3,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { writeFileSync, statSync } from 'node:fs';
+import { Ducker } from './duck.ts';
 
 export const SR = 48000;
 const BLOCK = 512;
@@ -28,6 +29,11 @@ export class Engine {
    *  so turning a bus down never changes how filthy it sounds. */
   faders = { master: 1, music: 1, vocals: 1, echo: 1 };
   private fadersNow = { master: 1, music: 1, vocals: 1, echo: 1 };
+  /** Study mode: the music steps back, and further while a voice is on the vocal bus. */
+  study = false;
+  private ducker = new Ducker(SR);
+  /** What study mode is multiplying the music by right now (1 = nothing). */
+  get ducking() { return this.ducker.gain; }
   /** Called before each block is rendered so schedulers can add voices just in time. */
   onBlock: BlockHook[] = [];
   /** Running level for visuals. */
@@ -125,6 +131,8 @@ export class Engine {
       if (keep) alive.push(v);
     }
     this.voices = alive;
+    // lines waiting for their bar count too: the music stays down between the sentences of a step
+    const speaking = alive.some((v) => v.bus === 'vocal');
 
     const out = new Int16Array(BLOCK * 2);
     const mg = this.muted ? 0 : this.musicGain;
@@ -152,8 +160,9 @@ export class Engine {
       now.music += (f.music - now.music) * 0.001;
       now.vocals += (f.vocals - now.vocals) * 0.001;
       now.echo += (f.echo - now.echo) * 0.001;
-      const ml = this.dist(xl, this.driveNow, 0) * now.music;
-      const mr = this.dist(xr, this.driveNow, 1) * now.music;
+      const music = now.music * this.ducker.next(this.study, speaking);
+      const ml = this.dist(xl, this.driveNow, 0) * music;
+      const mr = this.dist(xr, this.driveNow, 1) * music;
       const wet = echo * 0.6 * now.echo;
       const vl = this.dist(vL[i] + wet, this.driveNow * 0.3, 2) * vg * now.vocals;
       const vr = this.dist(vR[i] + wet, this.driveNow * 0.3, 3) * vg * now.vocals;

@@ -12,6 +12,7 @@ export const ROLES = {
   harmony: { label: 'harmony', voice: 'af_bella' },
   hypeSing: { label: 'hype man, singing', voice: 'af_nicole' },
   hypeRap: { label: 'hype man, rapping', voice: 'am_puck' },
+  focus: { label: 'focus guide (deep)', voice: 'am_onyx' },
 } as const;
 export type Role = keyof typeof ROLES;
 
@@ -24,10 +25,23 @@ export interface VoiceTweak {
 }
 export const PLAIN_VOICE: VoiceTweak = { level: 1, speed: 1, pitch: 0, grit: 1 };
 
+/** The permission modes worth remembering. Bypass is left out: it takes a command line flag every time. */
+export const SAVED_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] as const;
+export type SavedMode = (typeof SAVED_MODES)[number];
+
+/** The session's mood, in the order ctrl+t walks them. */
+export const MOODS = ['energetic', 'soft', 'focus'] as const;
+export type Mood = (typeof MOODS)[number];
+export const nextMood = (m: Mood): Mood => MOODS[(MOODS.indexOf(m) + 1) % MOODS.length];
+
 export interface Settings {
+  /** Claude Code's permission mode, as the human last picked it */
+  permissionMode: SavedMode;
   // modes
-  soft: boolean;
+  mood: Mood;
   lullaby: boolean;
+  /** lessons are played in study mode */
+  study: boolean;
   hype: boolean;
   vj: boolean;
   band: boolean;
@@ -61,7 +75,8 @@ export interface Settings {
 
 export function defaults(): Settings {
   return {
-    soft: false, lullaby: false, hype: true, vj: true, band: true, digger: true, morph: true, mouse: true,
+    permissionMode: 'default',
+    mood: 'energetic', lullaby: false, study: true, hype: true, vj: true, band: true, digger: true, morph: true, mouse: true,
     evolve: 1, hypeBars: 4, hypeSing: 0.75, vjBars: 4, diggerSec: 20,
     master: 1, music: 1, vocals: 1, echo: 1, drive: -1, faders: {}, mutes: [],
     roles: Object.fromEntries(Object.entries(ROLES).map(([k, r]) => [k, r.voice])) as Record<Role, string>,
@@ -89,7 +104,10 @@ export function sanitize(raw: unknown): Settings {
     if (typeof dflt === 'boolean' && typeof v === 'boolean') out[key] = v;
     else if (range) out[key] = num(v, dflt as number, ...range);
   }
-  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  s.permissionMode = SAVED_MODES.find((m) => m === raw.permissionMode) ?? s.permissionMode;
+  // settings saved before there were three moods only knew `soft`
+  s.mood = MOODS.find((m) => m === raw.mood) ?? (raw.soft === true ? 'soft' : s.mood);
+  const strings = (v: unknown) =>(Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
   s.mutes = strings(raw.mutes);
   s.pool = strings(raw.pool);
   if (isObject(raw.faders)) {

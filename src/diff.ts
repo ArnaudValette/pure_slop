@@ -35,7 +35,7 @@ export type Row =
 
 export interface FileDiff {
   path: string;
-  status: 'M' | 'A' | 'D' | 'R' | 'N'; // N = untracked (new, not added)
+  status: 'M' | 'A' | 'D' | 'R' | 'N' | '·'; // N = untracked (new, not added) · = shown on the code board
   add: number;
   del: number;
   rows: Row[];
@@ -89,7 +89,7 @@ export async function loadDiff(cwd: string): Promise<FileDiff[]> {
 export type Pane = 'prompt' | 'files' | 'diff';
 
 /** Tabs → spaces; raw control bytes in file content must never reach the terminal. */
-const clean = (s: string) => s.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f]/g, '·');
+export const clean = (s: string) => s.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f]/g, '·');
 const SCROLLOFF = 3;
 const HSTEP = 4;
 
@@ -104,8 +104,23 @@ function matches(text: string, q: string): number[] {
 }
 
 const STATUS_COLOR: Record<FileDiff['status'], string> = {
-  M: rgb(255, 200, 80), A: rgb(110, 230, 130), N: rgb(110, 230, 130), D: rgb(255, 100, 100), R: rgb(130, 180, 255),
+  M: rgb(255, 200, 80), A: rgb(110, 230, 130), N: rgb(110, 230, 130), D: rgb(255, 100, 100), R: rgb(130, 180, 255), '·': rgb(130, 180, 255),
 };
+
+/** What it takes to draw one unchanged line. */
+export interface ContextLine {
+  path: string;
+  line: number;
+  /** the text, scrolled sideways, with search matches highlighted */
+  text: string;
+  /** spaces up to the right edge, for lines with a background colour */
+  pad: string;
+  gutter: string;
+  numW: number;
+  /** the cursor is on this line */
+  here: boolean;
+  accent: string;
+}
 
 /** View state, vim keys and renderer. Pure strings out; the TUI clips them to the screen. */
 export class DiffView {
@@ -129,12 +144,12 @@ export class DiffView {
   private pattern = '';
   private note = '';
   private lastPane: 'files' | 'diff' = 'diff';
-  private lastH = 20;
-  private textW = 60;
+  protected lastH = 20;
+  protected textW = 60;
   /** first file of the list on screen */
   private listTop = 0;
 
-  private cwd: string;
+  protected cwd: string;
   constructor(cwd: string) { this.cwd = cwd; }
 
   async refresh(): Promise<void> {
@@ -194,12 +209,12 @@ export class DiffView {
   // ── motions ──────────────────────────────────────────────────────────────
 
   /** Rows of the selected file visible at once. */
-  private get view() { return Math.max(1, this.lastH - 2); }
+  protected get view() { return Math.max(1, this.lastH - 2); }
   private get off() { return Math.min(SCROLLOFF, Math.floor((this.view - 1) / 2)); }
   private get len() { return this.current?.rows.length ?? 0; }
   private get maxScroll() { return Math.max(0, this.len - this.view); }
 
-  private clamp() {
+  protected clamp() {
     this.cur = Math.max(0, Math.min(this.cur, this.len - 1));
     this.scroll = Math.max(0, Math.min(this.scroll, this.maxScroll));
   }
@@ -424,18 +439,39 @@ export class DiffView {
     return `${this.files.length} files, +${add} -${del}: ` + this.files.map((f) => `${f.status} ${f.path} +${f.add} -${f.del}`).join(', ');
   }
 
+  // ── what the pane says about itself (the code board answers differently) ──
+
+  protected titleRow(accent: string): string {
+    const add = this.files.reduce((s, f) => s + f.add, 0), del = this.files.reduce((s, f) => s + f.del, 0);
+    return ` ${bold}${accent}DIFF${reset} ${dim}vs HEAD${reset}  ${this.files.length} files  ${rgb(110, 230, 130)}+${add}${reset} ${rgb(255, 100, 100)}-${del}${reset}${this.loading ? `  ${dim}refreshing…${reset}` : ''}${this.error ? `  ${rgb(255, 100, 100)}${this.error}${reset}` : ''}`;
+  }
+
+  protected fileStat(f: FileDiff): string { return `+${f.add} -${f.del}`; }
+
+  protected keyHint(): string {
+    return this.pane === 'prompt' ? 'ctrl+w hkl enter · pgup/pgdn scroll · ctrl+g close'
+      : this.pane === 'files' ? 'j k select · l open · / search · ctrl+w hjkl windows · esc prompt · q close'
+        : 'j k h l · gg G · ]c [c hunk · ]f [f file · / n N · ctrl+w hjkl windows · esc prompt · q close';
+  }
+
+  protected fileLabel(f: FileDiff): string {
+    return ({ M: 'modified', A: 'added', N: 'new (untracked)', D: 'deleted', R: 'renamed', '·': '' })[f.status];
+  }
+
+  /** Columns taken by the line numbers: old and new side by side. */
+  protected gutterWidth(numW: number): number { return numW * 2 + 1; }
+
+  protected contextRow(c: ContextLine): string {
+    return `${c.gutter} ${c.here ? bg(55, 55, 85) : ''} ${c.text}${c.here ? c.pad : ''}${reset}`;
+  }
+
   render(w: number, h: number, accent: string): string[] {
     this.lastH = h;
     this.clamp();
     const out: string[] = [];
-    const add = this.files.reduce((s, f) => s + f.add, 0), del = this.files.reduce((s, f) => s + f.del, 0);
-    const title = ` ${bold}${accent}DIFF${reset} ${dim}vs HEAD${reset}  ${this.files.length} files  ${rgb(110, 230, 130)}+${add}${reset} ${rgb(255, 100, 100)}-${del}${reset}${this.loading ? `  ${dim}refreshing…${reset}` : ''}${this.error ? `  ${rgb(255, 100, 100)}${this.error}${reset}` : ''}`;
     const showcmd = this.count + this.pending;
-    const keys = this.pane === 'prompt' ? 'ctrl+w hkl enter · pgup/pgdn scroll · ctrl+g close'
-      : this.pane === 'files' ? 'j k select · l open · / search · ctrl+w hjkl windows · esc prompt · q close'
-        : 'j k h l · gg G · ]c [c hunk · ]f [f file · / n N · ctrl+w hjkl windows · esc prompt · q close';
     if (this.cmd) out.push(` ${bold}${this.cmd.lead}${this.cmd.text}${reset}${inv} ${reset}`);
-    else out.push(`${title}   ${showcmd ? `${bold}${showcmd}${reset}  ` : ''}${this.note ? `${rgb(255, 200, 80)}${this.note}${reset}` : `${dim}${keys}${reset}`}`);
+    else out.push(`${this.titleRow(accent)}   ${showcmd ? `${bold}${showcmd}${reset}  ` : ''}${this.note ? `${rgb(255, 200, 80)}${this.note}${reset}` : `${dim}${this.keyHint()}${reset}`}`);
     const body = h - 1;
     if (!this.files.length) {
       for (let y = 0; y < body; y++) out.push(y === Math.floor(body / 2) ? `${' '.repeat(Math.max(0, Math.floor(w / 2) - 10))}${dim}nothing changed. clean floor.${reset}` : '');
@@ -456,7 +492,7 @@ export class DiffView {
     for (let y = 0; y < listH; y++) {
       const f = this.files[top + y];
       if (!f) { left.push(' '.repeat(listW)); continue; }
-      const stat = `+${f.add} -${f.del}`;
+      const stat = this.fileStat(f);
       const nameW = listW - stat.length - 5;
       const name = f.path.length > nameW ? '…' + f.path.slice(-(nameW - 1)) : f.path.padEnd(nameW);
       const sel = top + y === this.file;
@@ -470,10 +506,11 @@ export class DiffView {
     const f = this.current!;
     const rw = w - listW - 3;
     const numW = Math.max(3, String(Math.max(...f.rows.map((r) => ('new' in r ? Math.max(r.new ?? 0, r.old ?? 0) : 0)), 1)).length);
-    this.textW = Math.max(1, rw - numW * 2 - 3);
+    const gutterW = this.gutterWidth(numW);
+    this.textW = Math.max(1, rw - gutterW - 2);
     const right: string[] = [];
     const focused = this.pane === 'diff';
-    const header = `${focused ? `${badge('DIFF', true)} ` : ''}${bold}${STATUS_COLOR[f.status]}${f.path}${reset} ${dim}${({ M: 'modified', A: 'added', N: 'new (untracked)', D: 'deleted', R: 'renamed' })[f.status]}${this.col ? ` · col ${this.col + 1}` : ''}${reset}`;
+    const header = `${focused ? `${badge('DIFF', true)} ` : ''}${bold}${STATUS_COLOR[f.status]}${f.path}${reset} ${dim}${this.fileLabel(f)}${this.col ? ` · col ${this.col + 1}` : ''}${reset}`;
     right.push(header);
     for (let y = 0; y < body - 1; y++) {
       const i = this.scroll + y;
@@ -483,17 +520,17 @@ export class DiffView {
       const here = focused && i === this.cur;
       if (r.k === 'hunk' || r.k === 'meta') {
         const style = r.k === 'hunk' ? `${rgb(120, 170, 255)}${dim}` : dim;
-        right.push(`${here ? `${accent}${bold}${'›'.padStart(numW * 2 + 1)}${reset} ${inv}` : ''}${style}${hl(clean(r.text))}${reset}`);
+        right.push(`${here ? `${accent}${bold}${'›'.padStart(gutterW)}${reset} ${inv}` : ''}${style}${hl(clean(r.text))}${reset}`);
         continue;
       }
       const on = (n?: number) => (n === undefined ? ' '.repeat(numW) : String(n).padStart(numW));
       const marked = this.mark && this.mark.path === f.path && r.new === this.mark.line;
       const gutter = marked ? `${'▶'.padStart(numW)} ${on(r.new)}` : `${on(r.old)} ${on(r.new)}`;
       const nums = here ? `${accent}${inv}${bold}${gutter}${reset}` : marked ? `${accent}${bold}${gutter}${reset}` : `${dim}${gutter}${reset}`;
-      const line = hl(text) + ' '.repeat(Math.max(0, this.textW - text.length));
-      if (r.k === 'add') right.push(`${nums} ${here ? bg(40, 105, 55) : bg(20, 60, 30)}${rgb(140, 245, 160)}+${line}${reset}`);
-      else if (r.k === 'del') right.push(`${nums} ${here ? bg(120, 40, 48) : bg(70, 22, 26)}${rgb(255, 140, 140)}-${line}${reset}`);
-      else right.push(`${nums} ${here ? bg(55, 55, 85) : ''} ${here ? line : hl(text)}${reset}`);
+      const pad = ' '.repeat(Math.max(0, this.textW - text.length));
+      if (r.k === 'add') right.push(`${nums} ${here ? bg(40, 105, 55) : bg(20, 60, 30)}${rgb(140, 245, 160)}+${hl(text)}${pad}${reset}`);
+      else if (r.k === 'del') right.push(`${nums} ${here ? bg(120, 40, 48) : bg(70, 22, 26)}${rgb(255, 140, 140)}-${hl(text)}${pad}${reset}`);
+      else right.push(this.contextRow({ path: f.path, line: r.new!, text: hl(text), pad, gutter: nums, numW, here, accent }));
     }
     const pos = f.rows.length > body - 1 ? `${dim}${Math.round(((this.scroll + body - 1) / f.rows.length) * 100)}%${reset}` : '';
     if (pos) right[0] += `  ${pos}`;

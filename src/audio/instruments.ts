@@ -4,9 +4,11 @@
 import { SR } from './engine.ts';
 import { SVF, env, blep, rnd } from './dsp.ts';
 
-export interface Gen { gen: (i: number) => number; length: number }
+/** `right` makes the sound stereo: `gen` is then the left ear (pan and effects don't apply). */
+export interface Gen { gen: (i: number) => number; length: number; right?: (i: number) => number }
 type Controls = Record<string, any>;
-type Instrument = (f0: number, h: Controls, durSec: number) => Gen;
+/** `start`: the engine frame the note begins on, for tones that must stay in phase across notes. */
+export type Instrument = (f0: number, h: Controls, durSec: number, start: number) => Gen;
 
 const TAU = 2 * Math.PI;
 
@@ -90,7 +92,7 @@ export const INSTRUMENTS: Record<string, Instrument> = {
   piano: (f0, h, durSec) => partials(
     [[1, 0.55, 1], [1.003, 0.2, 1], [2, 0.28, 0.6], [3.01, 0.14, 0.4], [4.02, 0.08, 0.28], [5.04, 0.05, 0.2]],
     Math.min(2, 1.1 * Math.pow(262 / f0, 0.4)), 0.15,
-  )(f0, h, durSec),
+  )(f0, h, durSec, 0),
   rhodes: (f0, h, durSec) => {
     const index = h.fmi ?? 1.6;
     return struck(h, durSec, 1.6, 0.14, (t) => {

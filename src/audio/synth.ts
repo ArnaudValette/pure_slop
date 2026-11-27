@@ -4,7 +4,8 @@
 import { SR, type Voice } from './engine.ts';
 import { SVF, env, blep, rnd } from './dsp.ts';
 import { DRUMS } from './catalog.ts';
-import { INSTRUMENTS } from './instruments.ts';
+import { INSTRUMENTS, type Gen } from './instruments.ts';
+import { FOCUS_INSTRUMENTS } from './focus-instruments.ts';
 
 export { KNOWN_SOUNDS } from './catalog.ts';
 
@@ -49,8 +50,12 @@ export function makeVoice(h: Hap, start: number, durSec: number): Voice | null {
 
   if (DRUMS.has(s)) {
     ({ gen, length } = drum(s, h, speed));
+  } else if (Object.hasOwn(FOCUS_INSTRUMENTS, s)) {
+    const made: Gen = FOCUS_INSTRUMENTS[s](hapFreq(h), h, durSec, start);
+    if (made.right) return stereoVoice(made.gen, made.right, made.length, start, gain);
+    ({ gen, length } = made);
   } else {
-    ({ gen, length } = Object.hasOwn(INSTRUMENTS, s) ? INSTRUMENTS[s](hapFreq(h), h, durSec) : tonal(s, h, durSec));
+    ({ gen, length } = Object.hasOwn(INSTRUMENTS, s) ? INSTRUMENTS[s](hapFreq(h), h, durSec, start) : tonal(s, h, durSec));
   }
 
   const filt = new SVF();
@@ -75,6 +80,22 @@ export function makeVoice(h: Hap, start: number, durSec: number): Voice | null {
         if (h.coarse && i % h.coarse !== 0) x = held; else held = x;
         L[off + k] += x * gL;
         R[off + k] += x * gR;
+      }
+      return i < length;
+    },
+  };
+}
+
+/** Each ear gets its own signal, untouched: a binaural beat dies if the two sides mix. */
+function stereoVoice(left: (i: number) => number, right: (i: number) => number, length: number, start: number, gain: number): Voice {
+  let i = 0;
+  return {
+    start,
+    render(L, R, off, n) {
+      for (let k = 0; k < n; k++, i++) {
+        if (i >= length) return false;
+        L[off + k] += left(i) * gain;
+        R[off + k] += right(i) * gain;
       }
       return i < length;
     },

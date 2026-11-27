@@ -4,7 +4,7 @@
 import { Strip, type Zones } from './mouse.ts';
 import type { Key } from './editor.ts';
 import { GROUPS, soundId } from './audio/mixer.ts';
-import { ROLES, PLAIN_VOICE, defaults, type Role, type Settings, type Store, type VoiceTweak } from './settings.ts';
+import { MOODS, ROLES, PLAIN_VOICE, defaults, type Role, type Settings, type Store, type VoiceTweak } from './settings.ts';
 
 const ESC = '\x1b[';
 const reset = `${ESC}0m`, dim = `${ESC}2m`, bold = `${ESC}1m`, inv = `${ESC}7m`;
@@ -45,7 +45,7 @@ export type Tab = (typeof TABS)[number];
 const OWNS: Record<Tab, (keyof Settings)[]> = {
   mixer: ['master', 'music', 'vocals', 'echo', 'drive', 'faders', 'mutes'],
   voices: ['roles', 'pool', 'tweaks'],
-  show: ['soft', 'lullaby', 'hype', 'vj', 'band', 'digger', 'morph', 'mouse', 'evolve', 'hypeBars', 'hypeSing', 'vjBars', 'diggerSec'],
+  show: ['mood', 'lullaby', 'hype', 'vj', 'band', 'digger', 'morph', 'mouse', 'evolve', 'hypeBars', 'hypeSing', 'vjBars', 'diggerSec'],
 };
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
@@ -192,14 +192,16 @@ export class SettingsPage {
   private showRows(): Row[] {
     const { store } = this.desk;
     const s = store.now;
-    const sw = (key: 'soft' | 'lullaby' | 'hype' | 'vj' | 'band' | 'digger' | 'morph' | 'mouse', label: string, hint: string): Row =>
+    const sw = (key: 'lullaby' | 'study' | 'hype' | 'vj' | 'band' | 'digger' | 'morph' | 'mouse', label: string, hint: string): Row =>
       ({ id: key, label, hint, check: { on: s[key], toggle: () => store.set(key, !store.now[key]) } });
     const at = EVOLVE.findIndex(([v]) => v >= s.evolve);
     return [
       { id: 'h-modes', label: 'modes', head: true },
-      sw('soft', 'soft mood', 'gentle music instead of energetic (ctrl+t)'),
+      { id: 'mood', label: 'mood', hint: 'focus: binaural beats, noise, a deep voice (ctrl+t)',
+        pick: { value: s.mood, step: (d) => store.set('mood', MOODS[(MOODS.indexOf(store.now.mood) + d + MOODS.length) % MOODS.length]) } },
       sw('lullaby', 'lullaby', 'long wrap-ups get sung softly (ctrl+l)'),
-      sw('hype', 'hype man', 'ad-libs over long busy stretches'),
+      sw('study', 'study mode', 'during lessons: quiet music, calm screen, captions'),
+      sw('hype', 'hype man', 'ad-libs over long busy stretches; in focus, quiet spoken cues'),
       { id: 'h-crew', label: 'crew (small models)', head: true },
       sw('band', 'house band', 'writes the loop of every phase'),
       sw('digger', 'crate digger', 'digs variations of the playing loop'),

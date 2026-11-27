@@ -4,7 +4,8 @@
 import { guessKey, shiftKey, type Key } from './key.ts';
 import { Engine, SR } from '../audio/engine.ts';
 import { makeVoice } from '../audio/synth.ts';
-import { DRUMS } from '../audio/catalog.ts';
+import { DRUMS, FOCUS_SOUNDS } from '../audio/catalog.ts';
+import type { Mood } from '../settings.ts';
 import { soundOf } from '../audio/mixer.ts';
 import { Evolver, BLOCK_BARS, category, transposeValue, hash01, fillHaps, type Section } from './evolve.ts';
 
@@ -15,6 +16,7 @@ const core: any = await import('@strudel/core');
 const mini: any = await import('@strudel/mini');
 const tonal: any = await import('@strudel/tonal');
 const { transpiler }: any = await import('@strudel/transpiler');
+core.registerControl('hz'); // beat rate of the binaural instrument
 await core.evalScope(core, mini, tonal);
 console.log = origLog;
 
@@ -147,7 +149,8 @@ export class Deck {
 
   /** Put the right distortion on the mixer for what is playing. */
   applyDrive() {
-    const drive = this.driveOverride ?? this.current?.drive ?? this.defaultDrive;
+    // distortion would add tones of its own to a focus bed: always clean there
+    const drive = this.focused ? 0 : this.driveOverride ?? this.current?.drive ?? this.defaultDrive;
     this.engine.drive = this.softening ? Math.min(drive, 0.12) : drive;
   }
 
@@ -157,7 +160,7 @@ export class Deck {
   /** Play one note of a sound right now, to hear where its fader sits. */
   audition(sound: string) {
     const pitched = !DRUMS.has(sound);
-    const low = ['bass', 'sub', 'reese', 'acid', 'moog', 'wobble'].includes(sound);
+    const low = ['bass', 'sub', 'reese', 'acid', 'moog', 'wobble', 'om'].includes(sound);
     const gain = this.gainOf(sound);
     const voice = makeVoice({ s: sound, gain, ...(pitched ? { note: low ? 'e2' : 'e4' } : {}) }, this.engine.frame, 0.5);
     if (voice && gain > 0) this.engine.add(voice);
@@ -192,12 +195,18 @@ export class Deck {
   /**
    * Session mood, set by the human. "soft" prefers each phase's "<phase>_soft" loop; a phase
    * without one still plays, softened by the deck (no kick, thinner drums, quieter, darker, clean).
+   * "focus" only ever plays "<phase>_focus" loops, and of those only the focus sounds.
    */
-  mood: 'energetic' | 'soft' = 'energetic';
+  mood: Mood = 'energetic';
   static SOFT_SUFFIX = '_soft';
+  static FOCUS_SUFFIX = '_focus';
 
   /** The loop a phase plays in the current mood. */
   resolve(phase: string): Loop | undefined {
+    if (this.mood === 'focus' && !phase.endsWith(Deck.FOCUS_SUFFIX)) {
+      // a phase without a focus bed of its own borrows the waiting one; no loop at all stays silent
+      return this.loops.get(phase + Deck.FOCUS_SUFFIX) ?? (this.loops.has(phase) ? this.loops.get('waiting' + Deck.FOCUS_SUFFIX) : undefined);
+    }
     if (this.mood === 'soft' && !phase.endsWith(Deck.SOFT_SUFFIX)) return this.loops.get(phase + Deck.SOFT_SUFFIX) ?? this.loops.get(phase);
     return this.loops.get(phase);
   }
@@ -206,9 +215,19 @@ export class Deck {
   missingSoft(phases: string[]) { return phases.filter((p) => this.loops.has(p) && !this.loops.has(p + Deck.SOFT_SUFFIX)); }
 
   /** Switch mood: the playing phase re-resolves on the next bar. */
-  setMood(mood: 'energetic' | 'soft') {
+  setMood(mood: Mood) {
     this.mood = mood;
-    if (this.phase !== 'silence') this.pending = { phase: this.phase, loop: this.resolve(this.phase) };
+    const phase = this.pending?.phase ?? this.phase;
+    if (phase !== 'silence') this.pending = { phase, loop: this.resolve(phase) };
+  }
+
+  /** The loop playing is a focus bed: no arrangement, no distortion, focus sounds only. */
+  get focused() { return !!this.current?.phase.endsWith(Deck.FOCUS_SUFFIX); }
+
+  /** The arrangement's say on relative bar `rel`: a focus bed only ever changes variation. */
+  private sectionAt(rel: number): Section {
+    const sec = this.evolver.at(rel);
+    return this.focused ? { name: 'groove', variation: sec.variation } : sec;
   }
 
   private keys = new WeakMap<object, Key | undefined>();
@@ -319,7 +338,7 @@ export class Deck {
   private arrange(bar: number) {
     if (!this.current) { this.engine.hpf = 20; this.engine.lpf = 20000; return; }
     const rel = this.relBar(bar);
-    const sec = this.evolver.at(rel);
+    const sec = this.sectionAt(rel);
     const pos = (Math.max(0, rel) % BLOCK_BARS) / (BLOCK_BARS - 1);
     const sweep = (r?: [number, number], dflt = 0) => (r ? r[0] * Math.pow(r[1] / r[0], pos) : dflt);
     this.engine.hpf = sweep(sec.hpf, 20);
@@ -346,7 +365,7 @@ export class Deck {
 
   private queryBar(loop: Loop, from: number, to: number) {
     const rel = this.relBar(from);
-    const sec = this.evolver.at(rel);
+    const sec = this.sectionAt(rel);
     const pat = loop.patterns[sec.variation] ?? loop.pattern;
     const bar = Math.floor(from + 1e-9);
     const lastBar = rel >= 0 && rel % BLOCK_BARS === BLOCK_BARS - 1;
@@ -362,6 +381,7 @@ export class Deck {
       const begin = h.whole.begin.valueOf();
       const dur = (h.whole.end.valueOf() - begin) / this.cps;
       let v = typeof h.value === 'object' ? h.value : { note: h.value };
+      if (this.focused && !FOCUS_SOUNDS.has(soundOf(v))) continue;
       if (soft) {
         const cat = category(v);
         if ((cat === 'hats' || cat === 'drums') && hash01(begin * 3.17) < 0.5) continue;

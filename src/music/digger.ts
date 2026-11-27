@@ -87,7 +87,7 @@ export class CrateDigger {
 
   /** Loops the digger may touch: anything that evolves, except question / lullaby beds. */
   eligible(loop?: Loop): loop is Loop {
-    return !!loop && (loop.evolve ?? 0.5) > 0 && loop.phase !== 'question' && loop.phase !== 'lullaby';
+    return !!loop && !loop.phase.endsWith('_focus') && (loop.evolve ?? 0.5) > 0 && loop.phase !== 'question' && loop.phase !== 'lullaby';
   }
 
   /** Enough versions already: no more automatic digs for this loop (`/digger now` still forces one). */

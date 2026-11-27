@@ -3,10 +3,11 @@
 // Usage: dj-claude [--cwd <dir>] [--model <id|alias>] [--no-soundcheck] [--silent] [--record out.wav] [--permission-mode <mode>]
 //                  [--lullaby] [--lullaby-model <id>] [--lullaby-min <chars>]
 //                  [--no-digger] [--digger-model <id>] [--digger-every <sec>]
-//                  [--no-hype] [--hype-model <id>] [--soft] [--no-band] [--band-model <id>]
+//                  [--no-hype] [--hype-model <id>] [--soft] [--focus] [--no-band] [--band-model <id>]
 //                  [--no-vj] [--vj-model <id>] [--no-mouse]
 // Modes, faders and voices are remembered (settings.ts, ctrl+o); these flags override them for one session.
-// Permission modes: manual (default) | acceptEdits | plan | auto | bypassPermissions (or --dangerously-skip-permissions).
+// Permission modes: manual | acceptEdits | plan | auto | bypassPermissions (or --dangerously-skip-permissions).
+// Without a flag, a session starts in the mode picked last time (manual the first time; bypass is never kept).
 import { query, type SDKUserMessage, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import { Engine } from './audio/engine.ts';
 import { Deck } from './music/deck.ts';
@@ -19,13 +20,18 @@ import { Lullaby } from './voice/lullaby.ts';
 import { mergeCommands, parseCommand, type Command } from './commands.ts';
 import { Evolver } from './music/evolve.ts';
 import { DiffView } from './diff.ts';
+import { CodeBoard, type Sketch, type Spot } from './board.ts';
+import { PictureBoard, showsPictures } from './picture/board.ts';
+import type { Action, Scene, State } from './picture/scene.ts';
+import type { Trail } from './trail.ts';
 import { CrateDigger } from './music/digger.ts';
 import { HypeMan } from './voice/hype.ts';
 import { HouseBand, BRIEFS, MAIN_PHASES } from './music/band.ts';
+import { Guide, installFocus } from './music/focus.ts';
 import { MODES, parseMode, nextMode, permissionHandler } from './permissions.ts';
 import { VJ } from './vj.ts';
 import { UsageMeter } from './usage.ts';
-import { Store, ROLES, PLAIN_VOICE, type Settings, type Role } from './settings.ts';
+import { Store, ROLES, PLAIN_VOICE, nextMood, MOODS, type Mood, type Settings, type Role } from './settings.ts';
 import { SettingsPage, TABS, type Tab } from './settings-page.ts';
 import { channelGain } from './audio/mixer.ts';
 
@@ -34,9 +40,11 @@ const flag = (n: string) => argv.includes(n);
 const opt = (n: string) => (argv.includes(n) ? argv[argv.indexOf(n) + 1] : undefined);
 const cwd = opt('--cwd') ?? process.cwd();
 const record = opt('--record');
+const store = new Store();
 const skipPermissions = flag('--dangerously-skip-permissions');
 const modeArg = opt('--permission-mode');
-const parsedMode = modeArg === undefined ? (skipPermissions ? 'bypassPermissions' : 'default') : parseMode(modeArg);
+// a flag wins for this session; otherwise start in the mode picked last time
+const parsedMode = modeArg !== undefined ? parseMode(modeArg) : skipPermissions ? 'bypassPermissions' : store.now.permissionMode;
 if (!parsedMode) {
   console.error(`unknown permission mode "${modeArg}". One of: ${Object.keys(MODES).join(', ')}`);
   process.exit(1);
@@ -56,6 +64,15 @@ const deck = new Deck(engine);
 const mc = new MC(deck);
 const ui = new TUI();
 const diff = (ui.diff = new DiffView(cwd));
+const board = new CodeBoard(cwd);
+const pictures = (ui.picture = new PictureBoard((s) => process.stdout.write(s)));
+/** The code pane holds one view at a time: put this one in it (closing the other). */
+function bringUp(view: DiffView) {
+  pictures.close();
+  if (ui.diff !== view) ui.diff?.close();
+  ui.diff = view;
+  view.open = true;
+}
 if (DRIVE !== undefined) deck.defaultDrive = engine.drive = Number(DRIVE);
 ui.level = () => engine.level;
 const lullaby = new Lullaby(deck, mc, { cwd, model: opt('--lullaby-model'), minChars: opt('--lullaby-min') ? Number(opt('--lullaby-min')) : undefined });
@@ -67,11 +84,13 @@ const digger = new CrateDigger(deck, { cwd, model: opt('--digger-model'), everyS
 digger.onStatus = (m) => ui.log(`\x1b[2m${m}\x1b[0m`);
 const hype = new HypeMan(mc, { cwd, model: opt('--hype-model'), keyOf: () => deck.key() });
 hype.onStatus = (m) => ui.log(`\x1b[2m${m}\x1b[0m`);
+const guide = new Guide(deck, mc);
+await installFocus(deck);
 const band = new HouseBand(deck, { cwd, model: opt('--band-model') });
 band.onStatus = (m) => ui.log(`\x1b[2m${m}\x1b[0m`);
 digger.wishOf = () => band.wish;
 lullaby.newBed = () => {
-  if (!band.enabled || deck.loops.get('lullaby')?.author === 'agent') return;
+  if (!band.enabled || deck.mood === 'focus' || deck.loops.get('lullaby')?.author === 'agent') return;
   const [lo, hi] = BRIEFS.lullaby.bpm;
   const bpm = Math.round(lo + Math.random() * (hi - lo));
   return { bpm, key: band.key, done: band.compose('lullaby', { bpm }) };
@@ -89,8 +108,8 @@ vj.onStatus = (m) => ui.log(`\x1b[2m${m}\x1b[0m`);
 // ── settings: what the human chose, pushed into the running app ──────────
 // The small models are on unless switched off (band: every phase's loop; hype: a fraction of a cent
 // per long turn; digger: ~$0.0013 per dig, ~$0.25/h; VJ: words, drawings and scenes).
-const store = new Store();
-if (flag('--soft')) store.override('soft', true);
+if (flag('--soft')) store.override('mood', 'soft');
+if (flag('--focus')) store.override('mood', 'focus');
 if (flag('--lullaby')) store.override('lullaby', true);
 for (const key of ['hype', 'vj', 'band', 'digger', 'mouse'] as const) if (flag(`--no-${key}`)) store.override(key, false);
 if (opt('--digger-every')) store.override('diggerSec', Math.max(10, Number(opt('--digger-every')) || 20));
@@ -102,14 +121,15 @@ mc.allows = (voice) => (!mc.voices.length || mc.voices.includes(voice))
 const faders = () => { const { master, music, vocals, echo } = store.now; engine.faders = { master, music, vocals, echo }; };
 const cast = () => {
   const r = store.now.roles;
-  mc.defaultVoice = r.rap; mc.hookVoice = r.hook; mc.croonVoice = r.croon; mc.harmonyVoice = r.harmony;
+  mc.defaultVoice = r.rap; mc.hookVoice = r.hook; mc.croonVoice = r.croon; mc.harmonyVoice = r.harmony; mc.focusVoice = r.focus;
   hype.singVoice = r.hypeSing; hype.rapVoice = r.hypeRap;
 };
 /** One setting → the running app, quietly (also how the session starts). */
 const sync: Partial<Record<keyof Settings, () => void>> = {
-  soft: () => { deck.setMood(store.now.soft ? 'soft' : 'energetic'); ui.soft = store.now.soft; },
+  // the calm screen filters serve both quiet moods
+  mood: () => { deck.setMood(store.now.mood); ui.mood = store.now.mood; },
   lullaby: () => { lullaby.enabled = ui.lullaby = store.now.lullaby; if (!lullaby.enabled) lullaby.cancel(); },
-  hype: () => { hype.enabled = store.now.hype; },
+  hype: () => { hype.enabled = guide.enabled = store.now.hype; },
   vj: () => { vj.enabled = store.now.vj; if (!vj.enabled) ui.cue = null; },
   band: () => { band.enabled = store.now.band; },
   digger: () => { digger.enabled = store.now.digger; },
@@ -140,12 +160,13 @@ const page = (ui.settings = new SettingsPage({
 }));
 function toggleSettings(tab?: Tab) {
   if (page.open && !tab) { page.open = false; return; }
-  diff.setPane('prompt');
+  ui.diff?.setPane('prompt');
   page.show(tab);
 }
 
 deck.listeners.push((e) => {
-  if (e.type === 'bar') { ui.newBar(e.bar); vj.onBar(e.bar, deck.phase, turnActive); if (turnActive) hype.onBar(deck.phase, deck.barSeconds()); }
+  if (e.type === 'bar') { ui.newBar(e.bar); vj.onBar(e.bar, deck.phase, turnActive); if (deck.mood === 'focus') guide.onBar(deck.phase);
+    else if (turnActive) hype.onBar(deck.phase, deck.barSeconds()); }
   else if (e.type === 'phase') { ui.setPhase(e.loop && e.loop.phase !== e.phase ? `${e.phase} (${e.loop.phase})` : e.phase); ui.bpm = deck.bpm; }
   else if (e.type === 'section') {
     ui.section = e.section.name === 'groove' && deck.evolver.effective <= 0 ? '' : e.section.name;
@@ -153,16 +174,32 @@ deck.listeners.push((e) => {
   }
   else if (e.type === 'hit' && (e.s === 'bd' || e.s === 'boom' || e.s === 'cp' || e.s === 'sd')) ui.hits = 1;
 });
-mc.listeners.push((e) => { if (e.type === 'line') ui.sing(e.text); });
+mc.listeners.push((e) => {
+  if (e.type !== 'line') return;
+  ui.sing(e.text);
+  if (ui.study) ui.log(e.text); // captions: they stay, and scroll back
+});
 
 // ── phase automation ─────────────────────────────────────────────────────
 let turnActive = false;
 let turnStarted = 0;
 let longTimer: NodeJS.Timeout | undefined;
-const autoPhase = () => (turnActive ? (Date.now() - turnStarted > BUSY_LONG_SEC * 1000 ? 'busy_long' : 'busy') : 'waiting');
+/** a lesson is on: it keeps its own music, however long the turn runs */
+let teaching = false;
+/** Study mode lasts as long as the lesson, if the human wants it. */
+const applyStudy = () => {
+  engine.study = ui.study = teaching && store.now.study;
+  if (!teaching) ui.trail = undefined; // the map goes with the lesson
+};
+const autoPhase = () => {
+  if (teaching) return 'lesson';
+  return turnActive ? (Date.now() - turnStarted > BUSY_LONG_SEC * 1000 ? 'busy_long' : 'busy') : 'waiting';
+};
 const goAuto = () => {
   const p = autoPhase();
-  if (!deck.play(p) && p === 'busy_long') deck.play('busy');
+  if (deck.play(p)) return;
+  if (p === 'busy_long') deck.play('busy');
+  if (p === 'lesson') deck.play('question') || deck.play('waiting');
 };
 
 function turnStart() {
@@ -176,6 +213,8 @@ function turnStart() {
 function turnEnd() {
   turnActive = false; ui.busy = false;
   clearTimeout(longTimer);
+  teaching = false; // a lesson left open (answered in chat, or interrupted) ends with the turn
+  applyStudy();
   goAuto();
 }
 
@@ -208,27 +247,74 @@ const stage = {
   autoPhase,
   showDiff: async (file?: string, at?: { line?: number; search?: string }) => {
     await diff.refresh();
-    diff.open = true;
+    bringUp(diff);
     const f = diff.focus(file, at);
     return { found: !file || !!f, summary: diff.summary(), shown: f?.path };
   },
   closeDiff: () => diff.close(),
+  showCode: async (file: string, spot: Spot, caption?: string) => {
+    const shown = await board.show(file, spot, caption);
+    bringUp(board);
+    return shown;
+  },
+  closeCode: () => { board.close(); pictures.close(); },
+  showPicture: (scene: Scene, state: State, caption?: string) => {
+    ui.diff?.close();
+    page.open = false;
+    pictures.show(scene, state, caption);
+  },
+  actPicture: (action: Action) => pictures.act(action),
+  checkPicture: async (scene: Scene, states: State[]) => {
+    if (!showsPictures()) throw new Error('this terminal cannot show pictures (it takes kitty or Ghostty, outside tmux): use a sketch or code instead');
+    await pictures.check(scene, states);
+  },
+  locateCode: (file: string, spot: Spot) => board.locate(file, spot),
+  showSketch: async (sketch: Sketch, caption?: string) => {
+    board.showSketch(sketch, caption);
+    bringUp(board);
+  },
+  locateSketch: async (sketch: Sketch) => board.locateSketch(sketch),
+  setTeaching: (on: boolean) => { teaching = on; applyStudy(); },
+  /** A lesson step starts: move the map along and head its captions. */
+  stepStarts: (heading: string, trail?: Trail) => {
+    ui.trail = trail;
+    if (ui.study) ui.log(`\x1b[2m── ${heading}\x1b[0m`);
+  },
+  readCode: async (file: string, spot: Spot) => {
+    const { path, rows, from = 1, to = rows.length } = await board.locate(file, spot);
+    return { file: path, from, lines: rows.slice(from - 1, to).map((r) => r.text) };
+  },
 };
 
-// ── diff pane ────────────────────────────────────────────────────────────
+// ── code pane: diff and board ────────────────────────────────────────────
 let diffTimer: NodeJS.Timeout | undefined;
-/** Re-read the working tree soon (debounced): edits land in bursts. */
+/** Re-read what is on screen soon (debounced): edits land in bursts. */
 const refreshDiffSoon = () => {
-  if (!diff.open) return;
+  if (!ui.diff?.open) return;
   clearTimeout(diffTimer);
-  diffTimer = setTimeout(() => void diff.refresh(), 300);
+  diffTimer = setTimeout(() => void ui.diff?.refresh(), 300);
 };
+/** /board: the human opens a file themselves, e.g. "src/tui.ts:40-60". No argument shows or hides the board. */
+async function toggleBoard(args: string) {
+  if (!args) {
+    if (pictures.open) return pictures.close();
+    if (board.open) return board.close();
+    if (!board.files.length) return say('board: give it a file, e.g. /board src/board.ts:40-60');
+    page.open = false;
+    bringUp(board);
+    return void board.refresh();
+  }
+  const [, file, from, to] = /^(.*?)(?::(\d+)(?:-(\d+))?)?$/.exec(args)!;
+  await board.show(file, { from: from ? Number(from) : undefined, to: to ? Number(to) : undefined });
+  page.open = false;
+  bringUp(board);
+}
 function toggleDiff(file?: string) {
   // from the settings page, asking for the diff brings it to the front rather than closing it
   const behind = page.open;
   page.open = false;
   if (diff.open && !file && !behind) return diff.close();
-  diff.open = true;
+  bringUp(diff);
   // the human asked for it: hand them the keyboard, unless they're typing or there is a question to answer
   if (ui.editor.empty && ui.mode.kind === 'prompt') diff.setPane('diff');
   void diff.refresh().then(() => {
@@ -241,12 +327,17 @@ let currentMode: PermissionMode = permissionMode;
 let autoAvailable = true;
 ui.permissionMode = currentMode;
 const showMode = (m: PermissionMode) => { currentMode = ui.permissionMode = m; ui.settle(m); };
+/** Only for the human's own picks: not for modes the agent or a command line flag puts us in. */
+function rememberMode(mode: PermissionMode) {
+  if (mode !== 'bypassPermissions') store.set('permissionMode', mode);
+}
 async function setMode(mode: PermissionMode) {
   if (mode === 'bypassPermissions' && !allowBypass) throw new Error('bypass needs a restart with --dangerously-skip-permissions');
   // the CLI has the last word: never show a mode that isn't in effect
   const now = (await q.setPermissionMode(mode))?.mode ?? mode;
   showMode(now);
   if (now !== mode) throw new Error(`${mode} refused, still ${MODES[now].label}`);
+  rememberMode(mode);
   say(`${MODES[mode].label}: ${MODES[mode].help}`);
 }
 /** shift+tab: serialized, so quick presses walk the ring one step at a time. */
@@ -279,7 +370,7 @@ const q = query({
     canUseTool: permissionHandler({
       ui,
       allowed: DJ_TOOL_NAMES,
-      onMode: showMode,
+      onMode: (m) => { showMode(m); rememberMode(m); },
       onWaiting: () => { deck.play('question') || deck.play('waiting'); },
       onAnswered: () => goAuto(),
     }),
@@ -292,11 +383,12 @@ const usage = new UsageMeter(q);
 ui.usage = () => usage.value;
 ui.sideCost = () => band.costUsd + vj.costUsd + hype.costUsd + digger.costUsd;
 
-// ── mood: soft / energetic for the session ───────────────────────────────
+// ── mood: energetic / soft / focus for the session ───────────────────────
 /** Phases we already asked the agent to write soft versions of (ask once per phase). */
 const softAsked = new Set<string>();
 /** The human switched the mood (the deck already follows): announce it, and get proper loops written. */
-function moodChanged(mood: 'energetic' | 'soft') {
+function moodChanged(mood: Mood) {
+  if (mood === 'focus') return say('◎ focus: binaural beats, noise and a deep voice (wear headphones for the beats)');
   if (band.enabled) {
     say(mood === 'soft' ? '☾ soft: the house band is on it' : '☀ energetic: the full loops are back');
     return band.fill();
@@ -315,16 +407,17 @@ function moodChanged(mood: 'energetic' | 'soft') {
 async function djWish(args: string) {
   if (!args) return say(band.wish ? `dj: playing your wish "${band.wish}" (/dj off to drop it)` : 'dj: tell me what to play, e.g. /dj dusty jazz house with rhodes');
   const wish = /^(off|reset|clear)$/i.test(args) ? '' : args;
-  if (band.enabled) {
+  if (band.enabled && store.now.mood !== 'focus') {
     say(wish ? '♬ dj: the house band heard you, new loops coming…' : '♬ dj: wish dropped, the band picks again');
     const landed = await band.request(wish);
     if (!landed) say('♬ dj: no new loop landed, the old ones keep playing');
     return;
   }
   band.wish = wish; // remembered in case the band comes back
+  if (store.now.mood === 'focus') return say('dj: focus plays its own fixed beds; the wish applies in the other moods');
   if (!wish) return say('dj: wish dropped');
   say('♬ dj: asking Claude to play it');
-  const phases = MAIN_PHASES.map((p) => (store.now.soft ? p + Deck.SOFT_SUFFIX : p));
+  const phases = MAIN_PHASES.map((p) => (store.now.mood === 'soft' ? p + Deck.SOFT_SUFFIX : p));
   send(`[DJ WISH] The human asks for this music: ${wish}\nCompose it now for these phases: ${phases.join(', ')}. ` +
     'Compose only; no performance, no visual, no other work. Then end your turn in one short line.');
 }
@@ -332,7 +425,8 @@ async function djWish(args: string) {
 /** A setting changed while playing (button, settings page or slash command). */
 store.onChange = (key) => {
   sync[key]?.();
-  if (key === 'soft') void moodChanged(store.now.soft ? 'soft' : 'energetic');
+  if (key === 'mood') void moodChanged(store.now.mood);
+  else if (key === 'study') { applyStudy(); say(`study mode ${store.now.study ? 'on: lessons play quiet, with captions' : 'off'}`); }
   else if (key === 'band' && band.enabled) void band.fill();
   else if (key === 'lullaby') ui.log(`\x1b[35m♡ lullaby ${lullaby.enabled ? 'on: long wrap-ups get sung softly' : 'off'}\x1b[0m`);
   else if (key === 'hype') say(`hype man ${hype.enabled ? 'on' : 'off'}`);
@@ -342,10 +436,10 @@ store.onChange = (key) => {
 const say = (m: string) => ui.log(`\x1b[35m♫\x1b[0m ${m}`);
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
 const EVOLVE_LEVELS: Record<string, number> = { off: 0, low: 0.5, on: 1, wild: 2 };
-const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
+const local: (Command & { run: (args: string, typed: string) => void | Promise<void> })[] = [
   { name: 'help', description: 'List commands and keys', source: 'dj', run: () => {
     say('commands: ' + ui.commands.map((c) => `/${c.name}`).join(' '));
-    say('keys: shift+tab permission mode · enter send · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t soft/energetic · ctrl+g diff · ctrl+c quit');
+    say('keys: shift+tab permission mode · enter send · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+c quit');
     say('mouse: the buttons, answers and settings are clickable, the wheel scrolls');
     say('chat text: wheel scrolls · drag selects and copies · double-click a word, triple-click a line · shift+drag for the terminal\'s own selection');
     say('windows (files, diff, prompt): ctrl+w h/j/k/l move, from anywhere · ctrl+w w cycle · esc back to prompt');
@@ -354,9 +448,11 @@ const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
   } },
   { name: 'exit', aliases: ['quit'], description: 'Leave the club', source: 'dj', run: () => ui.onQuit() },
   { name: 'mute', description: 'Mute / unmute the music', source: 'dj', run: () => ui.onToggleMute() },
-  { name: 'mood', aliases: ['soft', 'energy'], argumentHint: '[soft|energetic]', description: 'Soft or energetic music for the session (ctrl+t)', source: 'dj', run: (a) => {
-    if (a && !/^(soft|energetic|hard|loud)$/.test(a)) return say('mood: soft or energetic');
-    store.set('soft', a ? a === 'soft' : !store.now.soft);
+  { name: 'mood', aliases: ['soft', 'energy', 'focus'], argumentHint: `[${MOODS.join('|')}]`, description: 'Energetic, soft or focus music for the session (ctrl+t)', source: 'dj', run: (a, name) => {
+    const asked = /^(hard|loud)$/.test(a) ? 'energetic' : a || (name === 'focus' || name === 'soft' ? name : '');
+    const mood = asked ? MOODS.find((m) => m === asked) : nextMood(store.now.mood);
+    if (!mood) return say(`mood: ${MOODS.join(', ')}`);
+    store.set('mood', mood);
   } },
   { name: 'settings', aliases: ['mixer', 'voices'], argumentHint: `[${TABS.join('|')}]`, description: 'Mixer, voice pool and switches (ctrl+o)', source: 'dj', run: (a) => {
     if (a && !TABS.includes(a as Tab)) return say(`settings: ${TABS.join(', ')}`);
@@ -368,6 +464,10 @@ const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
     say(`mouse ${store.now.mouse ? 'on' : 'off'}`);
   } },
   { name: 'lullaby', description: 'Toggle lullaby mode (long wrap-ups get sung softly)', source: 'dj', run: () => ui.onToggleLullaby() },
+  { name: 'study', argumentHint: '[on|off]', description: 'Lessons with quiet music, a calm screen and captions', source: 'dj', run: (a) => {
+    if (a && !/^(on|off)$/.test(a)) return say('study: on or off');
+    store.set('study', a ? a === 'on' : !store.now.study);
+  } },
   { name: 'skip', description: 'Skip the vocals currently playing', source: 'dj', run: () => ui.onSkipVocals() },
   { name: 'evolve', argumentHint: '[off|low|on|wild]', description: 'How much the arrangement reshapes the loops', source: 'dj', run: (a) => {
     if (a) {
@@ -454,6 +554,7 @@ const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
     say(`vj ${vj.enabled ? 'on' : 'off'} · ${vj.model} · new words every ${vj.every} bars · ${vj.shown} shown / ${vj.bred} scenes bred / ${vj.calls} calls / ${vj.failed} failed · $${vj.costUsd.toFixed(4)}`);
   } },
   { name: 'diff', argumentHint: '[file]', description: 'Show / hide what changed since HEAD (ctrl+g)', source: 'dj', run: (a) => toggleDiff(a || undefined) },
+  { name: 'board', argumentHint: '[file[:from-to]]', description: 'Show a file on the code board, with a spotlight on some lines', source: 'dj', run: toggleBoard },
   { name: 'cls', description: 'Clear the transcript panel', source: 'dj', run: () => ui.transcript.clear() },
 ];
 let remoteCommands: Command[] = [];
@@ -470,7 +571,7 @@ function submit(text: string) {
   const mine = cmd && local.find((c) => c.name === cmd.name || c.aliases?.includes(cmd.name));
   if (mine) {
     ui.log(`\x1b[2m❯ ${text}\x1b[0m`);
-    Promise.resolve(mine.run(cmd.args)).catch((e) => say(`/${mine.name}: ${e?.message ?? e}`));
+    Promise.resolve(mine.run(cmd.args, cmd.name)).catch((e) => say(`/${mine.name}: ${e?.message ?? e}`));
     return;
   }
   // everything else (plain prompts, Claude Code commands, skills) goes to the agent as-is
@@ -491,7 +592,7 @@ function shortInput(name: string, input: any): string {
   if (name === 'mcp__dj__compose') return (input.loops ?? []).map((l: any) => l.phase).join(', ');
   if (name === 'mcp__dj__play') return input.phase;
   if (name === 'mcp__dj__visual') return input.text ?? input.mode ?? 'art';
-  return String(input.command ?? input.file_path ?? input.pattern ?? input.description ?? '').slice(0, 120);
+  return String(input.command ?? input.file_path ?? input.file ?? input.pattern ?? input.description ?? '').slice(0, 120);
 }
 
 (async () => {
@@ -547,15 +648,16 @@ ui.onInterrupt = () => { lullaby.cancel(); mc.stop(); ui.dismiss(); q.interrupt(
 ui.onCycleMode = cycleMode;
 ui.onToggleDiff = () => toggleDiff();
 ui.onToggleMute = () => { engine.muted = !engine.muted; ui.muted = engine.muted; };
-ui.onToggleMood = () => store.set('soft', !store.now.soft);
+ui.onToggleMood = () => store.set('mood', nextMood(store.now.mood));
 ui.onSkipVocals = () => { if (lullaby.active) lullaby.cancel(); else mc.stop(); };
 ui.onToggleLullaby = () => store.set('lullaby', !store.now.lullaby);
 ui.onToggleSettings = () => toggleSettings();
 ui.buttons = () => {
   const s = store.now;
   return [
-    { label: '☀ hard', on: !s.soft, color: [255, 190, 60], press: () => store.set('soft', false) },
-    { label: '☾ soft', on: s.soft, color: [150, 200, 255], press: () => store.set('soft', true) },
+    { label: '☀ hard', on: s.mood === 'energetic', color: [255, 190, 60], press: () => store.set('mood', 'energetic') },
+    { label: '☾ soft', on: s.mood === 'soft', color: [150, 200, 255], press: () => store.set('mood', 'soft') },
+    { label: '◎ focus', on: s.mood === 'focus', color: [150, 230, 190], press: () => store.set('mood', 'focus') },
     { label: '♡ lullaby', on: s.lullaby, color: [255, 150, 200], press: ui.onToggleLullaby },
     { label: '♫ hype', on: s.hype, color: [210, 130, 255], press: () => store.set('hype', !s.hype) },
     { label: ui.muted ? '✕ muted' : '♪ mute', on: ui.muted, color: [255, 100, 100], press: ui.onToggleMute },

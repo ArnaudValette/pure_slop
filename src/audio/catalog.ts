@@ -35,7 +35,14 @@ export const TONAL = {
   'raw waves': {
     sine: '', sawtooth: '', saw: '', square: '', triangle: '', tri: '', noise: '',
   },
+  'focus': {
+    binaural: 'two pure tones, one per ear; hz = beat rate between them, default 10; needs headphones',
+    brown: 'deep soft noise', pink: 'balanced noise', om: 'deep wordless chanting voice',
+  },
 };
+
+/** The only sounds heard in the focus mood. */
+export const FOCUS_SOUNDS = new Set(Object.keys(TONAL.focus));
 
 export const DRUMS = new Set<string>(Object.values(DRUM_KITS).flatMap((g) => Object.keys(g)));
 

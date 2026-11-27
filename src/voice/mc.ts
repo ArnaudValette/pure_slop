@@ -41,6 +41,8 @@ export class MC {
   hookVoice = 'af_heart';
   croonVoice = 'af_heart';
   harmonyVoice = 'af_bella';
+  /** The one voice of the focus mood: every line is spoken by it, slow and low. */
+  focusVoice = 'am_onyx';
   /** Every voice the model offers, known once it has loaded. */
   voices: string[] = [];
   /** May a line ask for this voice by name? (the settings page's voice pool) */
@@ -132,7 +134,7 @@ export class MC {
 
   /** Perform lines on the beat, after anything already queued. Resolves once the last line has finished sounding.
    *  `filler`: background ad-libs; dropped the moment a real performance arrives. */
-  perform(lines: Line[], opts: { speed?: number; filler?: boolean } = {}): Promise<void> {
+  perform(lines: Line[], opts: { speed?: number; filler?: boolean; started?: (index: number) => void } = {}): Promise<void> {
     if (!opts.filler && this.fillerOnly && this.pending) this.stop();
     this.fillerOnly = !!opts.filler && (this.pending === 0 || this.fillerOnly);
     const gen = this.abortGen;
@@ -144,13 +146,20 @@ export class MC {
     return run;
   }
 
-  private async performNow(lines: Line[], opts: { speed?: number }, gen: number): Promise<void> {
+  private async performNow(lines: Line[], opts: { speed?: number; started?: (index: number) => void }, gen: number): Promise<void> {
     await this.ready;
-    const speed = opts.speed ?? 1.1;
+    const calm = this.deck.mood === 'focus';
+    const speed = calm ? 0.9 : opts.speed ?? 1.1;
     const bar = this.deck.barSeconds();
 
     // kick off synthesis for every line right away (worker processes them in order)
     const clips = lines.map((l) => {
+      if (calm) {
+        const t = this.tweakOf(this.focusVoice);
+        const tweak = { ...t, pitch: t.pitch - 3 };
+        const main = this.synth(l.text, this.focusVoice, (speed * tweak.speed) / semitones(tweak.pitch));
+        return { main, dbl: undefined, style: 'calm' as const, sungBars: 0, tweak, dblTweak: tweak };
+      }
       const style = l.style ?? 'rap';
       const cast = style === 'hook' ? this.hookVoice : style === 'croon' ? this.croonVoice : this.defaultVoice;
       const v = l.voice && this.allows(l.voice) ? l.voice : cast;
@@ -188,8 +197,8 @@ export class MC {
       let start = this.deck.nextBarFrame();
       while (start < cursor) start += Math.round(bar * SR);
       const croon = style === 'croon';
-      const lofi = style === 'whisper' ? 0.6 : croon ? 0.08 : 0.3;
-      const gain = style === 'whisper' ? 0.6 : croon ? 0.9 : 1;
+      const lofi = style === 'whisper' ? 0.6 : croon || style === 'calm' ? 0.08 : 0.3;
+      const gain = style === 'whisper' ? 0.6 : croon ? 0.9 : style === 'calm' ? 0.85 : 1;
       const pan = style === 'hook' || (croon && dbl) || clip.harmony ? 0.38 : 0.5;
       const grit = (x: number, t: VoiceTweak) => Math.min(1, x * t.grit);
       const v = makeSampleVoice(clip.audio, clip.rate, start, { rate: rate * pitch, lofi: grit(lofi, tweak), gain: gain * tweak.level, pan });
@@ -206,7 +215,9 @@ export class MC {
       // announce the line when it actually starts sounding
       const delayMs = Math.max(0, ((start - this.deck.engine.frame) / SR) * 1000);
       setTimeout(() => {
-        if (gen === this.abortGen) this.emit({ type: 'line', text: lines[i].text, index: i, total: lines.length, bars });
+        if (gen !== this.abortGen) return;
+        opts.started?.(i);
+        this.emit({ type: 'line', text: lines[i].text, index: i, total: lines.length, bars });
       }, delayMs);
     }
     const endMs = Math.max(0, ((cursor - this.deck.engine.frame) / SR) * 1000);

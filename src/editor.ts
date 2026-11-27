@@ -27,6 +27,7 @@ export type Key =
   | { t: 'wordLeft' } | { t: 'wordRight' } | { t: 'killWord' }
   | { t: 'ctrl'; c: string } // ctrl+letter, c is the lowercase letter
   | MouseEvent
+  | { t: 'cellSize'; w: number; h: number } // the terminal's answer to "ESC [ 16 t"
   | { t: 'ignore' };
 
 /** The left button (press, drag, release) and the wheel. Cells are 0-based. */
@@ -121,6 +122,10 @@ function decodeCsi(params: string, final: string): Key {
     case 'H': return { t: 'home' };
     case 'F': return { t: 'end' };
     case 'Z': return { t: 'shiftTab' };
+    case 't': { // ESC [ 6 ; height ; width t
+      const [h, w] = params.split(';').slice(1).map(Number);
+      return a === '6' && h > 0 && w > 0 ? { t: 'cellSize', w, h } : { t: 'ignore' };
+    }
     case '~':
       if (a === '1' || a === '7') return { t: 'home' };
       if (a === '4' || a === '8') return { t: 'end' };

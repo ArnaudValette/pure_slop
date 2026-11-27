@@ -90,7 +90,8 @@ export class HouseBand {
 
   /** Compose whatever the current mood is still missing, or has from before the latest wish. */
   fill(phases = MAIN_PHASES) {
-    if (!this.enabled) return;
+    // focus beds are built in: nothing to write until the mood changes back
+    if (!this.enabled || this.deck.mood === 'focus') return;
     for (const p of phases.map((p) => this.nameFor(p))) {
       const loop = this.deck.loops.get(p);
       const outdated = loop?.author === 'house' && (this.wishedAs.get(p) ?? '') !== this.wish;
@@ -100,7 +101,7 @@ export class HouseBand {
 
   /** A new task: new working music. */
   newTask(request: string) {
-    if (!this.enabled || !this.fresh) return;
+    if (!this.enabled || !this.fresh || this.deck.mood === 'focus') return;
     for (const p of ['busy', 'busy_long'].map((p) => this.nameFor(p))) {
       // a wish on its way outranks a new task: dropping it would leave an agent loop in place
       if (!this.writing.get(p)) void this.compose(p, { context: request });

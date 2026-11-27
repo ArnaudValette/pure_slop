@@ -125,6 +125,17 @@ export function makeCtx(w: number, h: number): SceneCtx {
   return ctx;
 }
 
+/** Study mode's backdrop: a few faint dots that come and go slowly, deaf to the beat.
+ *  Not part of the rotation. */
+export const STUDY_SCENE: Scene = {
+  name: 'study', code: '', builtin: true,
+  fn: (x, y, t) => {
+    if (hash(x, y, 3) < 0.985) return null;
+    const glow = 0.5 + 0.5 * Math.sin(t * 0.4 + hash(x, y, 5) * 6.28);
+    return ['·', [40 + 30 * glow, 48 + 34 * glow, 70 + 50 * glow]];
+  },
+};
+
 export class Scenes {
   map = new Map<string, Scene>();
   constructor() {

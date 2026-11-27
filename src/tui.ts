@@ -7,7 +7,7 @@
 //  └ input / choices / permission      ┘
 
 import { Editor, KeyReader, cw, type Key } from './editor.ts';
-import { Scenes, makeCtx, hsl, toRgb, type RGB, type Scene, type SceneCtx } from './visuals.ts';
+import { Scenes, STUDY_SCENE, makeCtx, hsl, toRgb, type RGB, type Scene, type SceneCtx } from './visuals.ts';
 import { render, artSprite, stackSprites, gradient, MOTIONS,type Sprite, type Move, type Paint } from './fonts.ts';
 import { FILTERS, pickFilter, dissolved } from './stagecraft.ts';
 import type { Cue } from './vj.ts';
@@ -20,6 +20,9 @@ import { Zones, Strip, type Zone } from './mouse.ts';
 import type { SettingsPage } from './settings-page.ts';
 import { Transcript } from './transcript.ts';
 import { copyToClipboard } from './clipboard.ts';
+import type { PictureBoard, Region } from './picture/board.ts';
+import { trailRows, type Trail } from './trail.ts';
+import type { Mood } from './settings.ts';
 
 const ESC = '\x1b[';
 const W = () => process.stdout.columns || 100;
@@ -88,8 +91,12 @@ export class TUI {
   sideCost = () => 0;
   busy = false;
   muted = false;
-  soft = false;
+  mood: Mood = 'energetic';
   lullaby = false;
+  /** a lesson in study mode: calm backdrop, and the spoken lines as captions in the transcript */
+  study = false;
+  /** the map of the lesson in progress: it stays above whatever is shown */
+  trail?: Trail;
   /** the buttons of the bar under the header */
   buttons: () => Button[] = () => [];
   /** the settings page (ctrl+o): replaces everything between the buttons and the prompt */
@@ -132,8 +139,10 @@ export class TUI {
   private sceneCtx = makeCtx(80, 10);
   /** slash commands offered by the "/" palette */
   commands: Command[] = [];
-  /** the diff pane (ctrl+g): replaces the visuals while open */
+  /** the code pane, replacing the visuals while open: the diff (ctrl+g) or the code board */
   diff?: DiffView;
+  /** real graphics (kitty, Ghostty), replacing the visuals while open */
+  picture?: PictureBoard;
   private palIdx = 0;
   private palQuery = '';
   private t0 = Date.now();
@@ -152,7 +161,12 @@ export class TUI {
 
   private lastFrame = '';
   private origConsole?: Pick<Console, 'log' | 'info' | 'warn' | 'error' | 'debug'>;
-  private onResize = () => { this.lastFrame = ''; process.stdout.write(`${ESC}2J`); };
+  private onResize = () => {
+    this.lastFrame = '';
+    // wiping the screen takes pictures with it, and a new font size changes the size of a cell
+    process.stdout.write(`${ESC}2J${this.picture ? `${ESC}16t` : ''}`);
+    this.picture?.invalidate();
+  };
 
   start() {
     // alt screen, hide cursor, autowrap OFF (an overlong row can never push the screen down)
@@ -171,6 +185,7 @@ export class TUI {
     this.timer = setInterval(() => this.draw(), 50);
     this.running = true;
     this.setMouse(this.mouse);
+    if (this.picture) process.stdout.write(`${ESC}16t`); // how many pixels is a cell?
     // even after a crash, don't leave the shell receiving mouse reports
     process.once('exit', () => this.setMouse(false));
   }
@@ -182,6 +197,7 @@ export class TUI {
   }
 
   stop() {
+    this.picture?.close();
     this.setMouse(false);
     this.running = false;
     clearInterval(this.timer);
@@ -197,7 +213,7 @@ export class TUI {
     this.bar = bar;
     if (bar % 8 === 0) this.sceneName = this.scenes.pick(this.phase, this.sceneName);
     // half-way between scene changes, the filter changes: something new every four bars
-    if (bar % 8 === 4) this.filter = pickFilter(this.filter, this.soft || this.lullaby);
+    if (bar % 8 === 4) this.filter = pickFilter(this.filter, this.mood !== 'energetic' || this.lullaby);
     if (this.visual && bar >= this.visual.until) this.visual = null;
     if (this.cue && (bar >= this.cue.until || this.cue.until - bar > 64)) this.cue = null;
   }
@@ -205,7 +221,7 @@ export class TUI {
   showCue(cue: Cue, bars: number) { this.cue = { ...cue, until: this.bar + bars, since: Date.now() }; }
 
   /** Is the visual area on screen, and free of the agent's own words and drawings? */
-  get visualsFree(): boolean { return !this.settings?.open && !this.diff?.open && !this.reading() && !this.visual?.art && !this.visual?.text; }
+  get visualsFree(): boolean { return !this.study && !this.settings?.open &&!this.diff?.open && !this.picture?.open && !this.reading() && !this.visual?.art && !this.visual?.text; }
 
   setPhase(phase: string) {
     if (phase === this.phase) return;
@@ -276,6 +292,7 @@ export class TUI {
 
   private handleKey(k: Key) {
     if (k.t === 'mouse') return this.zones.handle(k);
+    if (k.t === 'cellSize') { if (this.picture) this.picture.cell = { w: k.w, h: k.h }; return; }
     if (k.t !== 'ignore') this.transcript.unselect(); // the highlight lasts until the next key
     // quit, silence (ctrl+s, tab), ctrl+g and ctrl+o work from every window
     if (k.t === 'ctrl') {
@@ -447,30 +464,43 @@ export class TUI {
     const footerH = footer.length;
     const lyricH = 4;
     const page = this.settings?.open ? this.settings : undefined;
+    /** where the picture goes in this frame, if it is on screen at all */
+    let canvas: Region | null = null;
     if (page) {
       const room = Math.max(3, h - rows.length - footerH);
       rows.push(...page.render(this.zones, rows.length, w, room, fg(hsl(hue))).slice(0, room));
     } else {
-      const avail = h - rows.length - footerH - lyricH;
+      // in study mode the lines are captions in the transcript: it takes the lyrics' rows and grows
       const read = this.mode.kind === 'choice' ? this.mode.read : undefined;
-      const diffOpen = !!this.diff?.open || !!read;
-      const visH = diffOpen ? Math.max(5, avail - 4) : Math.max(3, Math.floor(avail * 0.5));
+      if (this.trail && !read) rows.push(...this.drawTrail(this.trail, w, fg(hsl(hue))));
+      const avail = h - rows.length - footerH - (this.study ? 0 : lyricH);
+      const picture = this.picture?.open && !read && !this.diff?.open ? this.picture : undefined;
+      const diffOpen = !!this.diff?.open || !!read || !!picture;
+      const logRows = this.study ? Math.max(6, Math.round(avail * 0.3)) : 4;
+      const visH = diffOpen ? Math.max(5, avail - logRows) : Math.max(3, Math.floor(avail * 0.5));
       const logH = Math.max(1, avail - visH);
 
       if (read) {
         this.zones.add({ x: 0, y: rows.length, w, h: visH, wheel: (d) => this.scrollReader(read, d * 3) });
         rows.push(...this.drawReader(read, w, visH, fg(hsl(hue))));
+      } else if (picture) {
+        // a title row, then blank rows for the picture to sit on
+        canvas = { x: 1, y: rows.length + 1, w: w - 2, h: visH - 1 };
+        const problem = picture.error ? `  ${fg([255, 100, 100])}${picture.error}${reset}` : `   ${dim}/board close${reset}`;
+        rows.push(` ${bold}${fg(hsl(hue))}BOARD${reset}  ${bold}${picture.caption}${reset}${problem}`, ...Array<string>(visH - 1).fill(''));
       } else if (diffOpen) {
         this.diff!.zones(this.zones, rows.length, w, visH);
         rows.push(...this.diff!.render(w, visH, fg(hsl(hue))).slice(0, visH));
       } else rows.push(...this.drawVisual(w, visH, t, lvl));
 
       // lyrics
-      const age = (Date.now() - this.lyric.at) / 1000;
-      const glow = Math.max(0, 1 - age / 6);
-      rows.push('');
-      rows.push(center(`${dim}${this.lyric.prev}${reset}`, w));
-      rows.push(center(`${bold}${fg(hsl(hue + 200, 1, 0.45 + glow * 0.3))}${this.lyric.cur ? `♪ ${this.lyric.cur} ♪` : ''}${reset}`, w));
+      if (!this.study) {
+        const age = (Date.now() - this.lyric.at) / 1000;
+        const glow = Math.max(0, 1 - age / 6);
+        rows.push('');
+        rows.push(center(`${dim}${this.lyric.prev}${reset}`, w));
+        rows.push(center(`${bold}${fg(hsl(hue + 200, 1, 0.45 + glow * 0.3))}${this.lyric.cur ? `♪ ${this.lyric.cur} ♪` : ''}${reset}`, w));
+      }
       // transcript: the wheel scrolls it, a drag selects and copies
       this.transcript.tick();
       const lines = this.transcript.render(w - 2, logH);
@@ -491,9 +521,11 @@ export class TUI {
     // Wrapped in a synchronized update (DEC 2026) so the terminal paints whole frames, no tearing.
     let out = '';
     for (let y = 0; y < h; y++) out += `${ESC}${y + 1};1H${fit(rows[y] ?? '', w).out}${reset}${ESC}K`;
-    if (out === this.lastFrame) return;
-    this.lastFrame = out;
-    process.stdout.write(`${ESC}?2026h${out}${ESC}?2026l`);
+    if (out !== this.lastFrame) {
+      this.lastFrame = out;
+      process.stdout.write(`${ESC}?2026h${out}${ESC}?2026l`);
+    }
+    this.picture?.place(canvas);
   }
 
   private copySelection() {
@@ -501,6 +533,16 @@ export class TUI {
     if (!text.trim()) return;
     this.copy(text);
     this.copied = { chars: [...text].length, at: Date.now() };
+  }
+
+  /** Two rows: where the lesson leads, and the stops around the one we are at. */
+  private drawTrail(trail: Trail, w: number, accent: string): string[] {
+    const { head, road } = trailRows(trail, w - 7);
+    const style = { done: fg([120, 220, 150]), here: `${bold}${accent}${inv}`, ahead: dim, more: dim };
+    return [
+      ` ${bold}${accent}MAP${reset}   ${head}`,
+      `       ${road.map((p) => `${style[p.mark]}${p.text}${reset}`).join('   ')}`,
+    ];
   }
 
   /** The line above the transcript, which also says what was copied and what is out of sight below. */
@@ -623,7 +665,7 @@ export class TUI {
       pushMode();
     } else {
       box.forEach((l, i) => { zones.add({ x: 0, y: rows.length, w, click: takeBack }); rows.push(` ${i === 0 ? `${fg(hsl(hue))}❯${reset}` : ' '} ${l}`); });
-      pushMode(` ${dim}· enter send · shift/alt+enter or \\⏎ newline · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t soft/energetic · ctrl+g diff · ctrl+w hjkl windows · ctrl+c quit${reset}`);
+      pushMode(` ${dim}· enter send · shift/alt+enter or \\⏎ newline · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+w hjkl windows · ctrl+c quit${reset}`);
     }
     return rows;
   }
@@ -633,7 +675,7 @@ export class TUI {
     const grid = this.drawScene(w, hgt, t, lvl);
     const v = this.visual;
     if (v?.art || v?.text) this.stampVisual(grid, w, hgt, t, v);
-    else if (this.cue) {
+    else if (this.cue && !this.study) {
       const c = this.cue;
       const sprite = c.art ? artSprite(c.art) : render(c.text ?? '', c.font, w - 4, hgt - 1);
       this.stamp(grid, w, hgt, t, sprite, MOTIONS[c.motion] ?? MOTIONS.still, gradient(c.colors), (Date.now() - c.since) / 1000);
@@ -659,13 +701,14 @@ export class TUI {
     const forced = [v?.scene, v?.mode].find((n) => n && this.scenes.get(n));
     const want = forced ?? (this.scenes.get(this.sceneName) ? this.sceneName : 'rain');
     if (want !== this.onStage.name) this.onStage = { name: want, prev: this.onStage.name, since: t };
-    const sc = this.scenes.get(want)!;
+    // study mode holds one quiet backdrop: no rotation, folds, dissolves or beat
+    const sc = this.study ? STUDY_SCENE : this.scenes.get(want)!;
     const progress = (t - this.onStage.since) / 1.5;
-    const old = this.morph && progress < 1 ? this.scenes.get(this.onStage.prev) : undefined;
+    const old = this.morph && !this.study && progress < 1 ? this.scenes.get(this.onStage.prev) : undefined;
     // a scene the agent asked for is shown as written
-    const filter = this.morph && !forced ? FILTERS[this.filter] ?? {} : {};
+    const filter = this.morph && !this.study && !forced ? FILTERS[this.filter] ?? {} : {};
     const ctx = this.sceneCtx;
-    Object.assign(ctx, { w, h: hgt, cx: w / 2, cy: hgt / 2, beat: this.hits, lvl, bar: this.bar, phase: this.phase, section: this.section, t });
+    Object.assign(ctx, { w, h: hgt, cx: w / 2, cy: hgt / 2, beat: this.study ? 0 : this.hits, lvl: this.study ? 0 : lvl, bar: this.bar, phase: this.phase, section: this.section, t });
     const grid: Grid = new Array(w * hgt);
     const trail = this.afterglow.length === grid.length ? this.afterglow : [];
     let src: Scene = sc;

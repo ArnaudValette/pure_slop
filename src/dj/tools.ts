@@ -6,6 +6,10 @@ import type { MC, Line } from '../voice/mc.ts';
 import { recordAnswer } from './listener.ts';
 import { Evolver } from '../music/evolve.ts';
 import { FONTS } from '../fonts.ts';
+import { SKETCH_WIDTH, type Shown, type Sketch, type Spot } from '../board.ts';
+import { Lesson, completeSketches, isPicture, mapStep, readCode, validate, type Classroom, type Draft, type ReadCode } from '../lesson.ts';
+import type { Action, Scene, State } from '../picture/scene.ts';
+import type { Trail } from '../trail.ts';
 
 export const DEFAULT_CHOICES = ['got it', 'too complex', 'more detail', 'again', 'next', 'stop'];
 
@@ -22,6 +26,26 @@ export interface Stage {
   /** Open the diff pane (fresh), focused on a file and optionally a line / text. */
   showDiff(file?: string, at?: { line?: number; search?: string }): Promise<{ found: boolean; summary: string; shown?: string }>;
   closeDiff(): void;
+  /** Put a project file on the code board, spotlight on some lines. Throws if it can't be shown. */
+  showCode(file: string, spot: Spot, caption?: string): Promise<Shown>;
+  closeCode(): void;
+  /** Throw if this code can't be put on the board. */
+  locateCode(file: string, spot: Spot): Promise<unknown>;
+  /** Put a drawing on the board. Throws if it can't be shown. */
+  showSketch(sketch: Sketch, caption?: string): Promise<unknown>;
+  /** Throw if this drawing can't be put on the board. */
+  locateSketch(sketch: Sketch): Promise<unknown>;
+  /** Put a picture on the screen, in a given state. */
+  showPicture(scene: Scene, state: State, caption?: string): void;
+  actPicture(action: Action): void;
+  /** Throw if the terminal can't show pictures, or if this one can't be drawn. */
+  checkPicture(scene: Scene, states: State[]): Promise<void>;
+  /** A lesson is on (or over): the music follows, and study mode with it. */
+  setTeaching(on: boolean): void;
+  /** A lesson step is about to be played; `trail` is the map to keep on screen with it. */
+  stepStarts(heading: string, trail?: Trail): void;
+  /** The lines a "code" object of a picture points at. Throws if the file can't be shown. */
+  readCode: ReadCode;
 }
 
 const lineSchema = z.object({
@@ -33,15 +57,104 @@ const lineSchema = z.object({
   voice: z.string().optional().describe('Kokoro voice id, e.g. am_michael, am_puck, af_heart, af_nicole, bf_emma, bm_george'),
 });
 
+const range = z.tuple([z.number(), z.number()]);
+const amount = z.union([z.number(), z.string()]);
+const hidden = z.boolean().optional().describe('Not on screen until a sentence shows it');
+
+const sceneSchema = z.object({
+  vars: z.record(z.string(), z.number()).optional().describe('Variables, with their starting values, e.g. {"n": 4}'),
+  whole: z.array(z.string()).optional().describe('Variables that only take whole values while they move'),
+  objects: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('formula'), id: z.string(), tex: z.string().describe('LaTeX. \\val{expr} or \\val[3]{expr} prints a value; \\mark{name}{..} is a part a sentence can light'), hidden }),
+    z.object({ kind: z.literal('text'), id: z.string(), text: z.string().max(240), hidden }),
+    z.object({
+      kind: z.literal('plot'), id: z.string(), x: range, y: range, hidden,
+      curves: z.array(z.object({ id: z.string(), f: z.string().describe('In x and the variables, e.g. "a*x^2". Products need "*"'), label: z.string().optional().describe('LaTeX'), hidden })).max(6).optional(),
+      bars: z.array(z.object({ id: z.string(), f: z.string(), from: amount, to: amount, n: amount, sample: z.enum(['left', 'mid', 'right']).optional(), hidden })).max(3).optional().describe('Rectangles under f: their number n may be a variable'),
+    }),
+    z.object({
+      kind: z.literal('diagram'), id: z.string(), hidden,
+      nodes: z.array(z.object({ id: z.string(), label: z.string().max(60).describe('Short; "\\n" starts a new row'), at: range.optional().describe('Grid cell [column, row]; omit for automatic layout'), hidden })).min(1).max(12),
+      arrows: z.array(z.object({ id: z.string(), from: z.string(), to: z.string(), label: z.string().max(20).optional(), hidden })).max(20).optional(),
+      direction: z.enum(['right', 'down']).optional().describe('Which way the arrows run. Default right.'),
+    }),
+    z.object({ kind: z.literal('table'), id: z.string(), rows: z.array(z.array(z.string().max(30))).min(1).max(12), header: z.boolean().optional().describe('Default true: the first row names the columns'), hidden }),
+    z.object({
+      kind: z.literal('code'), id: z.string(), hidden,
+      file: z.string().describe('A project file: its lines are read for you'),
+      from: z.number().int().min(1).optional(), to: z.number().int().min(1).optional().describe('30 lines at most, fewer read better'), search: z.string().optional(),
+    }),
+  ])).min(1).max(10),
+});
+
+const actionSchema = z.object({
+  show: z.array(z.string()).optional(),
+  hide: z.array(z.string()).optional(),
+  lit: z.array(z.string()).optional().describe('Highlighted from now on (replaces the previous ones): ids (a box, an arrow...), "formulaId.markName", "barsId.3", "tableId.2" (row after the header), "tableId.2.1" (cell), "codeId.12" or "codeId.12-18" (line numbers of the file)'),
+  set: z.record(z.string(), z.number()).optional().describe('Variables move to these values, animated'),
+  seconds: z.number().min(0.2).max(20).optional().describe('Duration of that movement'),
+});
+
+const stepSchema = z.object({
+  say: z.array(lineSchema.extend({ do: actionSchema.optional().describe('What happens on the picture as this sentence starts') })).min(1).max(8).describe('What the voice says. Short plain sentences.'),
+  picture: z.object({
+    title: z.string().min(1).max(30).describe('Name of the picture'),
+    scene: sceneSchema.optional().describe('What is in it. Omit to continue an earlier picture with this title, as the steps before left it.'),
+  }).optional().describe('Instead of "code": a real picture, laid out for you (formulas, plots, boxes and arrows, tables, code). Preferred whenever the terminal shows pictures.'),
+  code: z.object({
+    file: z.string(),
+    from: z.number().int().min(1).optional(),
+    to: z.number().int().min(1).optional(),
+    search: z.string().optional(),
+  }).optional().describe('Code on the board during this step, like show_code. Omit to keep what is there.'),
+  sketch: z.object({
+    title: z.string().min(1).max(30).describe('Name of the drawing'),
+    lines: z.array(z.string()).optional().describe(`The drawing, one string per row, ${SKETCH_WIDTH} columns at most. Omit to reuse the lines of an earlier step with this title.`),
+    reveal: z.number().int().min(1).optional().describe('Show only the first N lines. Default: all'),
+    from: z.number().int().min(1).optional().describe('First line of the spotlight, among the revealed ones'),
+    to: z.number().int().min(1).optional(),
+    search: z.string().optional(),
+  }).optional().describe('Instead of code: a drawing in plain text, for terminals without pictures'),
+  caption: z.string().max(90).optional().describe('One short line shown above the board'),
+  check: z.object({
+    question: z.string(),
+    choices: z.array(z.string()).min(2).max(4),
+    answer: z.string().describe('The right one, copied from choices'),
+  }).optional().describe('A real exercise with one right answer, asked at the end of the step'),
+});
+
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
 const err = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
 export function djServer(deck: Deck, mc: MC, stage: Stage) {
-  const playPhase = (phase: string) => {
+  const playPhase = (phase: string): boolean => {
     if (deck.play(phase)) return true;
-    // documented fallbacks: question -> waiting, busy_long -> busy
-    const fb = ({ question: 'waiting', busy_long: 'busy' } as Record<string, string>)[phase];
-    return fb ? deck.play(fb) : false;
+    // documented fallbacks: lesson -> question -> waiting, busy_long -> busy
+    const fb = ({ lesson: 'question', question: 'waiting', busy_long: 'busy' } as Record<string, string>)[phase];
+    return fb ? playPhase(fb) : false;
+  };
+
+  /** the lesson in progress, kept between calls so it can be edited and resumed */
+  let lesson: Lesson | undefined;
+  const classroom: Classroom = {
+    locate: async (slide, states) => {
+      if (isPicture(slide)) return stage.checkPicture(slide.scene, states ?? []);
+      if (!('file' in slide)) return stage.locateSketch(slide);
+      const { file, ...spot } = slide;
+      return stage.locateCode(file, spot);
+    },
+    show: async (slide, caption, state, trail) => {
+      stage.stepStarts(caption, trail);
+      if (!slide) return stage.closeCode();
+      if (isPicture(slide)) return stage.showPicture(slide.scene, state!, caption);
+      if (!('file' in slide)) return stage.showSketch(slide, caption);
+      const { file, ...spot } = slide;
+      await stage.showCode(file, spot, caption);
+    },
+    act: (action) => stage.actPicture(action),
+    speak: (lines, started) => mc.perform(lines, { started }),
+    hush: () => mc.stop(),
+    ask: (question, choices) => stage.askHuman(question, choices),
   };
 
   return createSdkMcpServer({
@@ -198,8 +311,82 @@ Call it again with another file/line as the explanation moves on. close: true hi
           } catch (e: any) { return err(String(e?.message ?? e)); }
         },
       ),
+      tool(
+        'show_code',
+        `Open the code board: any file of the project (changed or not), with line numbers, in place of the visuals.
+Give a line range (from, to) or a text snippet (search): those lines are spotlit, the rest is dimmed. Use it to teach code: call it again to move the spotlight as the explanation moves on.
+Spotlight small blocks (about 1 to 15 lines). The tool does not return the file's content: read the file yourself first. close: true hides the board.`,
+        {
+          file: z.string().optional().describe('Path or unambiguous part of a path, e.g. "src/tui.ts"'),
+          from: z.number().int().min(1).optional().describe('First line of the spotlight'),
+          to: z.number().int().min(1).optional().describe('Last line of the spotlight (default: from)'),
+          search: z.string().optional().describe('Or: spotlight the first line containing this text'),
+          caption: z.string().max(100).optional().describe('One short line saying what to look at, shown above the code'),
+          close: z.boolean().optional(),
+        },
+        async ({ file, from, to, search, caption, close }) => {
+          if (close) { stage.closeCode(); return ok('Code board closed.'); }
+          if (!file) return err('Give a file to show, or close: true.');
+          try {
+            const r = await stage.showCode(file, { from, to, search }, caption);
+            return ok(`On the board: ${r.path}${r.from ? ` lines ${r.from}-${r.to}` : ''} (of ${r.total}).`);
+          } catch (e: any) { return err(String(e?.message ?? e)); }
+        },
+      ),
+      tool(
+        'teach',
+        `Give a lesson: a list of steps, played with voice and board in step. This is the way to explain anything longer than a couple of lines.
+A new lesson needs a goal and the reason for its order: they open it, as a map with the steps' captions. Most concrete first: the problem, then the solution, then how it is built. One new idea per step.
+A step shows code (a spotlight on a project file), a picture, or a sketch (a drawing in characters).
+A picture is real graphics: you name objects (formula, text, plot with curves and rectangles, diagram of boxes and arrows, table, code) and variables, the program lays them out: drawings on the left, formulas and text on the right; with no text, drawings sit side by side (stacked if a row of more than 3 boxes needs the width). Each spoken line can carry "do" (show, hide, lit, set), applied as that line starts: light what you are talking about, every sentence. Later steps name the same title without a scene to continue it. For software, put a "code" object beside a "diagram" and light the lines and the box together. Keep a picture to 2 or 3 objects so everything stays readable. The goal and the current stop stay on screen above it. In a terminal without pictures, use a sketch: to build one up, send its lines once, then name it again with a larger \`reveal\` and move the spotlight. Use only characters one cell wide (Unicode maths and box drawing are fine, no emoji) and check that your columns line up.
+Each step is ONE idea: 1 to 4 short spoken lines, usually with a small spotlight (1 to 15 lines) on the code they talk about. Send the whole lesson (about 3 to 10 steps) in one call, and add a \`check\` every few steps.
+The human drives with one key: next / back / again are handled instantly, without you. The call returns when the lesson ends or when the human needs you: "simpler", "deeper", a typed question, or a wrong answer.
+Then react by calling teach again: at "replace" swaps the current step for your new ones (simpler, or another angle after a wrong answer); at "after" inserts steps after the current one (deeper, or answering a question), and the rest of the lesson follows. Call with neither title nor steps to resume where you left off.
+Steps added "after" are a detour: keep it to 1 or 2 steps with no new terms. Detours don't stack: a new one drops what was left of the previous one.
+Read the files first so the line numbers are right.`,
+        {
+          title: z.string().max(60).optional().describe('Name of a new lesson (required with at "new")'),
+          goal: z.string().max(160).optional().describe('Required for a new lesson. Completes "After this you can ..."'),
+          why: z.string().max(240).optional().describe('Required for a new lesson: why the steps come in this order'),
+          steps: z.array(stepSchema).min(1).max(20).optional(),
+          at: z.enum(['new', 'replace', 'after']).optional().describe('Where the steps go. Default "new".'),
+        },
+        async ({ title, goal, why, steps, at = 'new' }) => {
+          try {
+            // new steps may reuse the drawings of the lesson so far
+            const earlier = at === 'new' ? [] : lesson?.steps.slice(0, lesson.at + 1);
+            const added = steps && completeSketches(await readCode(steps as Draft[], stage.readCode), earlier);
+            if (added) await validate(added, classroom);
+            if (added && at === 'new') {
+              if (!title || !goal || !why) return err('A new lesson needs a title, a goal and the why of its order.');
+              const map = mapStep(goal, why, added);
+              await validate([map], classroom);
+              lesson = new Lesson(title, [map, ...added], goal);
+            } else if (!lesson) return err('No lesson in progress: send a title and steps.');
+            else if (added && at === 'replace') lesson.replace(added);
+            else if (added) lesson.insertAfter(added);
+
+            stage.setTeaching(true);
+            playPhase('lesson');
+            const leave = () => { stage.setTeaching(false); playPhase(stage.autoPhase()); };
+            const out = await lesson.play(classroom).catch((e) => { leave(); throw e; });
+            // otherwise the human is waiting for more steps: the lesson is still on while they get written
+            if (out.why === 'finished' || out.why === 'stop' || out.why === 'cancelled') leave();
+
+            const where = `step ${lesson.progress} of "${lesson.title}"`;
+            if (out.why === 'finished') { recordAnswer('finished', lesson.title); return ok(`The lesson "${lesson.title}" is finished: the human went through all ${lesson.length} steps.`); }
+            if (out.why === 'cancelled') return ok(`The human interrupted the lesson at ${where}.`);
+            const reply = 'answer' in out ? out.answer : out.why;
+            recordAnswer(out.why === 'wrong' ? 'wrong answer' : reply, lesson.title);
+            if (out.why === 'stop') return ok(`The human stopped the lesson at ${where}.`);
+            if (out.why === 'wrong') return ok(`Wrong answer at ${where}: "${reply}". Explain it another way (at "replace"), with a check again.`);
+            if (out.why === 'question') return ok(`At ${where} the human says: "${reply}". Answer with new steps (at "after"), or resume.`);
+            return ok(`At ${where} the human asks for "${reply}". Send steps at "${out.why === 'simpler' ? 'replace' : 'after'}".`);
+          } catch (e: any) { return err(String(e?.message ?? e)); }
+        },
+      ),
     ],
   });
 }
 
-export const DJ_TOOL_NAMES = ['compose', 'play', 'perform', 'ask', 'visual', 'scene', 'show_diff'].map((n) => `mcp__dj__${n}`);
+export const DJ_TOOL_NAMES = ['compose', 'play', 'perform', 'ask', 'visual', 'scene', 'show_diff', 'show_code', 'teach'].map((n) => `mcp__dj__${n}`);
