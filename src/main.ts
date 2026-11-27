@@ -5,7 +5,7 @@
 //                  [--lullaby] [--lullaby-model <id>] [--lullaby-min <chars>]
 //                  [--no-digger] [--digger-model <id>] [--digger-every <sec>]
 //                  [--no-hype] [--hype-model <id>] [--soft] [--focus] [--no-band] [--band-model <id>]
-//                  [--no-vj] [--vj-model <id>] [--no-mouse]
+//                  [--no-vj] [--vj-model <id>] [--no-mouse] [--no-update]
 // Modes, faders and voices are remembered (settings.ts, ctrl+o); these flags override them for one session.
 // Permission modes: manual | acceptEdits | plan | auto | bypassPermissions (or --dangerously-skip-permissions).
 // Without a flag, a session starts in the mode picked last time (manual the first time; bypass is never kept).
@@ -35,6 +35,9 @@ import { UsageMeter } from './usage.ts';
 import { Store, ROLES, PLAIN_VOICE, nextMood, MOODS, type Mood, type Settings, type Role } from './settings.ts';
 import { SettingsPage, TABS, type Tab } from './settings-page.ts';
 import { channelGain } from './audio/mixer.ts';
+import { autoUpdate } from './update.ts';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => argv.includes(n);
@@ -51,6 +54,21 @@ if (!parsedMode) {
   process.exit(1);
 }
 const permissionMode: PermissionMode = parsedMode;
+
+// The installed build (dist/) syncs itself with GitHub, then restarts into the new version.
+// Running from source (npm start) never updates.
+let updateNote = process.env.DJ_UPDATE_NOTE;
+delete process.env.DJ_UPDATE_NOTE;
+if (!updateNote && !flag('--no-update') && import.meta.url.endsWith('.js')) {
+  console.log('checking for updates…');
+  const update = autoUpdate(fileURLToPath(new URL('..', import.meta.url)));
+  if (update.updated) {
+    const env = { ...process.env, DJ_UPDATE_NOTE: update.message };
+    const child = spawnSync(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { env, stdio: 'inherit' });
+    process.exit(child.status ?? 1);
+  }
+  updateNote = update.message;
+}
 // bypass is only reachable when asked for on the command line
 const allowBypass = skipPermissions || permissionMode === 'bypassPermissions';
 // Claude model for the session (id or alias: opus, sonnet, haiku…). Via npm: `npm start -- --model opus`
@@ -683,6 +701,7 @@ process.on('SIGTERM', ui.onQuit);
 
 // ── go ───────────────────────────────────────────────────────────────────
 ui.start();
+if (updateNote) ui.log(`\x1b[2m${updateNote}\x1b[0m`);
 ui.log('\x1b[2mloading voice model…\x1b[0m');
 engine.start({ sink: flag('--silent') ? 'null' : 'auto', capture: !!record });
 if (engine.player) ui.log(`\x1b[2maudio out: ${engine.player}\x1b[0m`);

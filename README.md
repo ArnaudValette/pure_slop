@@ -17,6 +17,8 @@ dj-claude
 
 The command points at this folder, so keep it where it is. After changing the sources, run `npm run build`.
 
+At startup, `dj-claude` fetches `main` from GitHub, fast-forwards, rebuilds and restarts. It leaves the folder alone if you have uncommitted changes, diverging commits or another branch, and `--no-update` turns it off.
+
 ## Develop
 
 ```sh

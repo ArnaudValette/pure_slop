@@ -4,4 +4,5 @@ node_modules/
 .scratch/
 CLAUDE.local.md
 dist/
+dist.next/
 PLAN.md
