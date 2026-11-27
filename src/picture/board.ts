@@ -69,7 +69,8 @@ export class PictureBoard {
 
   private scene?: Scene;
   private state: State = { vars: {}, hidden: [], lit: [] };
-  private moving?: { from: State; action: Action; since: number };
+  /** a movement under way; `clock`: seconds since it began */
+  private moving?: { from: State; action: Action; clock: () => number };
   private region: Region | null = null;
   /** id of the picture on screen, 0: none */
   private shown = 0;
@@ -100,10 +101,14 @@ export class PictureBoard {
     this.timer.unref();
   }
 
-  /** A sentence starts: do what comes with it. A movement still under way is finished first. */
-  act(action: Action) {
+  /**
+   * A sentence starts: do what comes with it. A movement still under way is finished first.
+   * It runs on `clock` (where the voice is in the sentence), else on the time since now.
+   */
+  act(action: Action, clock?: () => number) {
     this.settle();
-    if (duration(action)) this.moving = { from: this.state, action, since: this.now() };
+    const since = this.now();
+    if (duration(action)) this.moving = { from: this.state, action, clock: clock ?? (() => (this.now() - since) / 1000) };
     else this.state = apply(this.state, action);
   }
 
@@ -121,8 +126,8 @@ export class PictureBoard {
   /** The state at this moment, part-way through a movement included. */
   current(): State {
     if (!this.moving || !this.scene) return this.state;
-    const { from, action, since } = this.moving;
-    const t = (this.now() - since) / 1000 / duration(action);
+    const { from, action, clock } = this.moving;
+    const t = clock() / duration(action);
     if (t < 1) return between(this.scene, from, action, t);
     this.settle();
     return this.state;

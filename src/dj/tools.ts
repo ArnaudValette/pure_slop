@@ -38,7 +38,7 @@ export interface Stage {
   locateSketch(sketch: Sketch): Promise<unknown>;
   /** Put a picture on the screen, in a given state. */
   showPicture(scene: Scene, state: State, caption?: string): void;
-  actPicture(action: Action): void;
+  actPicture(action: Action, clock?: () => number): void;
   posePicture(state: State): void;
   /** The text of the lesson step, kept on screen. */
   showScript(script: Script): void;
@@ -159,10 +159,10 @@ export function djServer(deck: Deck, mc: MC, stage: Stage) {
       const { file, ...spot } = slide;
       await stage.showCode(file, spot, caption);
     },
-    act: (action) => stage.actPicture(action),
+    act: (action, clock) => stage.actPicture(action, clock),
     pose: (state) => stage.posePicture(state),
     script: (script) => stage.showScript(script),
-    speak: (lines, started, next) => mc.perform(lines, { started, next, lesson: true }),
+    speak: (lines, started, next, from) => mc.perform(lines, { started, next, from, lesson: true }),
     hush: () => mc.stop(),
     ask: (question, choices) => stage.askHuman(question, choices),
   };

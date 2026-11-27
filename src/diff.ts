@@ -10,7 +10,7 @@
 // Changes = `git diff HEAD` (staged + unstaged) + untracked files shown as new.
 //
 // Navigation is vim-like. Three windows: files, diff, and the prompt below them (which is "insert mode").
-//   ctrl+w h j k l   move between windows       ctrl+w w cycle · ctrl+w q close · esc back to the prompt
+//   ctrl+w h j k l   move between windows       ctrl+w w cycle · ctrl+w q close · i back to the prompt
 //   (works from the prompt too, even with text in it, and opens the pane if it is closed)
 //   j k, h l, 0 $    cursor line, side scroll   (counts work: 12j)
 //   gg G :42         top, bottom, line number   ctrl+d/u ctrl+f/b ctrl+e/y  H M L  zz zt zb
@@ -310,8 +310,7 @@ export class DiffView {
     if (this.cmd) return this.cmdKey(k);
     const ch = k.t === 'char' ? k.s : '';
     if (k.t === 'esc') {
-      // first cancel a half-typed command, otherwise hand the keyboard back to the prompt
-      if (!this.pending && !this.count) this.setPane('prompt');
+      // only drops a half-typed command, as in vim; i and ctrl+w j go back to the prompt
       this.pending = ''; this.count = '';
       return;
     }
@@ -450,8 +449,8 @@ export class DiffView {
 
   protected keyHint(): string {
     return this.pane === 'prompt' ? 'ctrl+w hkl enter · pgup/pgdn scroll · ctrl+g close'
-      : this.pane === 'files' ? 'j k select · l open · / search · ctrl+w hjkl windows · esc prompt · q close'
-        : 'j k h l · gg G · ]c [c hunk · ]f [f file · / n N · ctrl+w hjkl windows · esc prompt · q close';
+      : this.pane === 'files' ? 'j k select · l open · / search · ctrl+w hjkl windows · i prompt · q close'
+        : 'j k h l · gg G · ]c [c hunk · ]f [f file · / n N · ctrl+w hjkl windows · i prompt · q close';
   }
 
   protected fileLabel(f: FileDiff): string {

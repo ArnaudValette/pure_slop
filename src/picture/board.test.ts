@@ -51,6 +51,48 @@ test('a variable moves over time, and a new action finishes the movement', async
   f.board.close();
 });
 
+test('a movement can run on the clock of the voice: still when it is still, and from any point', () => {
+  const f = fake();
+  f.board.show(integral);
+  let heard = 0;
+  f.board.act({ set: { n: 100 }, seconds: 4 }, () => heard);
+  f.wait(10);
+  assert.equal(f.board.current().vars.n, 4, 'time passes, the voice has not moved');
+  heard = 2;
+  const middle = f.board.current().vars.n;
+  assert.ok(middle > 4 && middle < 100);
+  heard = 5;
+  assert.equal(f.board.current().vars.n, 100);
+  f.board.close();
+});
+
+test('a paused sentence shows its movement part-way, and playing takes it up from there', async () => {
+  const posed: number[] = [];
+  let seen: number | undefined;
+  let control!: (c: 'pause' | 'toggle') => void;
+  let heard = 2;
+  const room: Classroom = {
+    locate: async () => {},
+    show: async () => {},
+    act: (_action, clock) => { seen = clock?.(); },
+    pose: (state) => posed.push(state.vars.n),
+    script: (s) => { if (s.control) control = s.control; },
+    speak: async (lines, started) => lines.forEach((_, i) => started(i, { words: [0, 2], length: 4, heard: () => heard })),
+    hush: () => {},
+    ask: async () => {
+      control('pause');
+      const paused = posed.at(-1)!;
+      assert.ok(paused > 4 && paused < 100, `part-way: ${paused}`);
+      control('toggle');
+      assert.equal(seen, 2);
+      return 'stop';
+    },
+  };
+  const say = [{ text: 'it grows', do: { set: { n: 100 }, seconds: 4 } }];
+  await new Lesson('t', [{ say, picture: { title: 'p', scene: integral } }]).play(room);
+  assert.ok(posed.length);
+});
+
 test('only graphics terminals outside tmux show pictures', () => {
   assert.ok(showsPictures({ TERM: 'xterm-kitty' }));
   assert.ok(showsPictures({ TERM_PROGRAM: 'ghostty' }));

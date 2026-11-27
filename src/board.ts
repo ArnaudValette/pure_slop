@@ -193,7 +193,7 @@ export class CodeBoard extends DiffView {
 
   protected override keyHint(): string {
     return this.pane === 'prompt' ? 'ctrl+w hkl scroll · pgup/pgdn · /board close'
-      : 'j k scroll · gg G · / n N search · ]f [f file · esc prompt · q close';
+      : 'j k scroll · gg G · / n N search · ]f [f file · i prompt · q close';
   }
 
   protected override fileStat(f: FileDiff): string { return String(f.rows.length); }

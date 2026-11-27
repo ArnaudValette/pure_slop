@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Narration, scriptRows, type Reciter, type Script } from './narration.ts';
+import type { Timing } from './voice/mc.ts';
 
 /** A room where the test says when each line starts to sound, and when the voice is done. */
 function room() {
   const log: string[] = [];
-  const tellings: { texts: string[]; start: (i: number) => void; done: () => void; fail: () => void }[] = [];
+  const tellings: { texts: string[]; from: number; start: (i: number, timing?: Timing) => void; done: () => void; fail: () => void }[] = [];
   let script!: Script;
   const reciter: Reciter = {
-    speak: (lines, start) => new Promise<void>((done, fail) => {
-      tellings.push({ texts: lines.map((l) => l.text), start, done, fail: () => fail(new Error('no voice')) });
+    speak: (lines, from, start) => new Promise<void>((done, fail) => {
+      tellings.push({ texts: lines.map((l) => l.text), from, start, done, fail: () => fail(new Error('no voice')) });
     }),
     hush: () => log.push('hush'),
-    rewind: (i) => log.push(`rewind ${i}`),
+    rewind: (i, seconds) => log.push(seconds === undefined ? `rewind ${i}` : `rewind ${i} @${seconds}`),
     act: (i) => log.push(`act ${i}`),
     show: (s) => { script = s; },
   };
@@ -61,21 +62,69 @@ test('the ends hold: nothing before the first sentence or after the last', () =>
   assert.equal(r.tellings.length, told);
 });
 
-test('pause stops the voice, and play starts the sentence over', async () => {
+/** A sentence of four words a second apart, as far in as the test says. */
+function sound(heard = 0) {
+  const clock = { heard };
+  const timing: Timing = { words: [0.3, 1.3, 2.3, 3.3], length: 4, heard: () => clock.heard };
+  return { clock, timing };
+}
+
+test('pause stops the voice, and play takes up at the same word', async () => {
   const r = room();
   r.narration.play();
-  r.last().start(1);
+  const s = sound();
+  r.last().start(1, s.timing);
+  s.clock.heard = 2.8;
+  assert.equal(r.script().word(), 2);
   const cut = r.last();
   r.narration.control('toggle');
   assert.equal(r.script().state, 'paused');
+  assert.equal(r.log.at(-1), 'rewind 1 @2.3', 'the picture stops where the voice will take up');
   // what the cut voice still reports changes nothing
+  s.clock.heard = 3.9;
   cut.start(2);
   cut.done();
   await settled();
   assert.equal(r.script().at, 1);
-  assert.equal(r.script().state, 'paused');
+  assert.equal(r.script().word(), 2);
   r.narration.control('toggle');
   assert.deepEqual(r.last().texts, ['two', 'three']);
+  assert.equal(r.last().from, 2);
+});
+
+test('playing from a word poses the picture before the sentence, then runs it on the voice', () => {
+  const r = room();
+  r.narration.play();
+  r.last().start(1, sound().timing);
+  r.log.length = 0;
+  r.narration.control({ to: 1, word: 3 });
+  assert.deepEqual(r.log, ['hush', 'rewind 1 @3.3'], 'known times: no jump back while the voice is on its way');
+  r.last().start(0, sound(3.3).timing);
+  assert.deepEqual(r.log.slice(2), ['rewind 1', 'act 1']);
+  assert.equal(r.script().word(), 3);
+  // the next sentence starts at its beginning
+  r.last().start(1);
+  assert.equal(r.script().word(), 0);
+});
+
+test('paused in the breath after a sentence, play goes on to the next one', () => {
+  const r = room();
+  r.narration.play();
+  r.last().start(0, sound(4.5).timing);
+  r.narration.control('pause');
+  assert.equal(r.log.at(-1), 'rewind 1');
+  r.narration.control('toggle');
+  assert.deepEqual(r.last().texts, ['two', 'three']);
+  assert.equal(r.last().from, 0);
+});
+
+test('without word times, play starts the sentence over', () => {
+  const r = room();
+  r.narration.play();
+  r.last().start(1, { words: [], length: 4, heard: () => 2 });
+  r.narration.control('toggle');
+  r.narration.control('toggle');
+  assert.equal(r.last().from, 0);
 });
 
 test('pause on a voice that has finished does nothing', async () => {

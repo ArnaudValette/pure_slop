@@ -303,7 +303,7 @@ const stage = {
     page.open = false;
     pictures.show(scene, state, caption);
   },
-  actPicture: (action: Action) => pictures.act(action),
+  actPicture: (action: Action, clock?: () => number) => pictures.act(action, clock),
   posePicture: (state: State) => pictures.pose(state),
   showScript: (script: Script) => {
     // a new step: its whole text joins the transcript, to be scrolled back later
@@ -486,11 +486,12 @@ const EVOLVE_LEVELS: Record<string, number> = { off: 0, low: 0.5, on: 1, wild: 2
 const local: (Command & { run: (args: string, typed: string) => void | Promise<void> })[] = [
   { name: 'help', description: 'List commands and keys', source: 'dj', run: () => {
     say('commands: ' + ui.commands.map((c) => `/${c.name}`).join(' '));
-    say('keys: shift+tab permission mode · enter send · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+c quit');
+    say('keys: shift+tab permission mode · enter send · ctrl+x stop the agent · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+c quit');
     say('mouse: the buttons, answers and settings are clickable, the wheel scrolls');
-    say('lessons (nothing typed): space pause / play · ← back a sentence · ↓ again · → skip · click a sentence to hear it');
+    say('lessons: esc pause · with nothing typed: enter or space play · ← back a sentence · ↓ again · → skip · click a word to hear from it');
+    say('lesson text (ctrl+w k): h j k l w b e 0 $ f t ; , gg G ( ) / ? n N and counts · enter play from the cursor · esc pause · i or ctrl+w j back to prompt');
     say('chat text: wheel scrolls · drag selects and copies · double-click a word, triple-click a line · shift+drag for the terminal\'s own selection');
-    say('windows (files, diff, prompt): ctrl+w h/j/k/l move, from anywhere · ctrl+w w cycle · esc back to prompt');
+    say('windows (files, diff, prompt): ctrl+w h/j/k/l move, from anywhere · ctrl+w w cycle · i back to prompt');
     say('files / diff (vim): j k h l 0 $ · gg G :42 · ctrl+d/u ctrl+f/b ctrl+e/y · H M L zz zt zb');
     say('files / diff: ]c [c hunk · ]f [f file · / n N search · i back to prompt · q close');
   } },

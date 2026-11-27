@@ -23,6 +23,7 @@ import { copyToClipboard } from './clipboard.ts';
 import type { PictureBoard, Region } from './picture/board.ts';
 import { trailRows, type Trail } from './trail.ts';
 import { scriptRows, type Control, type Script } from './narration.ts';
+import { LessonText, colOf, wordOf } from './lesson-text.ts';
 import type { Mood } from './settings.ts';
 
 const ESC = '\x1b[';
@@ -100,6 +101,10 @@ export class TUI {
   trail?: Trail;
   /** the text of the lesson step: it stays under whatever is shown */
   script?: Script;
+  /** that text as a window: the vim cursor on it, and whether it has the keyboard */
+  lessonText = new LessonText();
+  /** ctrl+w pressed during a lesson: the next key says which window */
+  private chord = false;
   /** the buttons of the bar under the header */
   buttons: () => Button[] = () => [];
   /** the settings page (ctrl+o): replaces everything between the buttons and the prompt */
@@ -297,9 +302,10 @@ export class TUI {
     if (k.t === 'mouse') return this.zones.handle(k);
     if (k.t === 'cellSize') { if (this.picture) this.picture.cell = { w: k.w, h: k.h }; return; }
     if (k.t !== 'ignore') this.transcript.unselect(); // the highlight lasts until the next key
-    // quit, silence (ctrl+s, tab), ctrl+g and ctrl+o work from every window
+    // quit, stopping the agent (ctrl+x), silence (ctrl+s, tab), ctrl+g and ctrl+o work from every window
     if (k.t === 'ctrl') {
       if (k.c === 'c') return this.onQuit();
+      if (k.c === 'x') return this.onInterrupt();
       if (k.c === 's') return this.onSkipVocals();
       if (k.c === 'g') return this.onToggleDiff();
       if (k.c === 'o') return this.onToggleSettings();
@@ -323,6 +329,7 @@ export class TUI {
       if (k.t === 'shiftTab') return this.onCycleMode();
     }
     if (this.readerKey(k)) return;
+    if (this.textKey(k)) return;
     if (this.diffKey(k)) return;
     const pal = this.palette();
     if (pal.length) {
@@ -336,7 +343,6 @@ export class TUI {
         return this.runCommand(sel.name);
       }
     }
-    if (k.t === 'esc') return this.onInterrupt();
     if (k.t === 'tab') return this.onToggleMute();
     if (this.scriptKey(k)) return;
     const m = this.mode;
@@ -364,47 +370,123 @@ export class TUI {
     this.editor.handle(k);
   }
 
-  /** During a lesson step, with nothing typed: space and the arrows move through its sentences. */
+  /** During a lesson step: esc pauses; with nothing typed, enter plays and space and the arrows move through its sentences. */
   private scriptKey(k: Key): boolean {
     const control = this.script?.control;
-    if (!control || this.mode.kind !== 'choice' || this.mode.read || !this.editor.empty) return false;
+    if (!control || this.mode.kind !== 'choice' || this.mode.read) return false;
+    if (k.t === 'esc') { control('pause'); return true; }
+    if (!this.editor.empty) return false;
     const c: Control | undefined = k.t === 'char' && k.s === ' ' ? 'toggle'
+      : k.t === 'enter' ? (this.script!.state === 'speaking' ? undefined : 'toggle')
       : k.t === 'left' ? 'previous' : k.t === 'down' ? 'repeat' : k.t === 'right' ? 'next' : undefined;
     if (c) control(c);
     return !!c;
   }
 
-  /** The step's sentences, the spoken one lit, under a row of controls. All of it can be clicked. */
-  private drawScript(script: Script, y: number, w: number, hgt: number, accent: string): string[] {
-    const { control, state, at } = script;
-    const bar = new Strip(this.zones, y).put(' ').put('TEXT', `${bold}${accent}`).put('  ');
-    bar.put(`sentence ${at + 1}/${script.sentences.length}`, dim);
-    if (state === 'paused') bar.put('  paused', `${bold}${fg([255, 200, 60])}`);
-    if (control) {
-      const button = (key: string, label: string, c: Control) => {
-        const click = () => control(c);
-        bar.put('   ').put(` ${key} `, inv, { click }).put(` ${label}`, '', { click });
-      };
-      button('space', state === 'speaking' ? 'pause' : 'play', 'toggle');
-      button('←', 'back', 'previous');
-      button('↓', 'again', 'repeat');
-      button('→', 'skip', 'next');
+  /** Is the lesson text window the one with the keyboard? Only while its step can be played. */
+  private textActive(): boolean {
+    return this.lessonText.focused && !!this.script?.control && this.mode.kind === 'choice' && !this.mode.read && !this.settings?.open;
+  }
+
+  /** The lesson text window, above the prompt: ctrl+w k goes up to it, then vim keys move its cursor. */
+  private textKey(k: Key): boolean {
+    const script = this.script, text = this.lessonText, d = this.diff;
+    if (!script?.control || this.mode.kind !== 'choice' || this.mode.read || k.t === 'tab') { this.chord = false; return false; }
+    if (this.chord) {
+      this.chord = false;
+      const to = k.t === 'char' ? k.s : k.t === 'ctrl' ? k.c
+        : ({ up: 'k', down: 'j', left: 'h', right: 'l', newline: 'j', backspace: 'h' } as Record<string, string>)[k.t] ?? '';
+      if (!text.focused && to === 'k') { text.focus(script); return true; }
+      if (text.focused) {
+        if (!to || !'hjklw'.includes(to)) return true;
+        text.blur();
+        if (to === 'j' || to === 'w' || (to === 'k' && !d?.open)) return true;
+      }
+      // the other windows (code board, files) are not ours: hand them the chord
+      d?.key({ t: 'ctrl', c: 'w' });
+      d?.key(k);
+      return true;
     }
-    const view = scriptRows(script, w - 6, hgt - 1);
+    if (k.t === 'ctrl' && k.c === 'w' && d?.pending !== '^W' && (text.focused || !this.paneFocused())) { this.chord = true; return true; }
+    if (!text.focused) return false;
+    // a paste was meant for the prompt
+    if (k.t === 'paste' && !text.typing) { text.blur(); return false; }
+    const request = text.key(k);
+    if (request === 'leave') text.blur();
+    else if (request) script.control(request.control);
+    return true;
+  }
+
+  /** The step's sentences, the spoken word lit, under a row of controls. All of it can be clicked. */
+  private drawScript(script: Script, y: number, w: number, hgt: number, accent: string): string[] {
+    const { control, state, at, sentences } = script;
+    const text = this.lessonText;
+    text.load(sentences);
+    const focused = this.textActive();
+    if (focused) text.sync(script);
+    const view = focused ? text.view(w - 6, hgt - 1) : scriptRows(script, w - 6, hgt - 1);
+    const cursor = 'cursor' in view ? view.cursor : undefined;
+
+    const bar = new Strip(this.zones, y).put(' ').put(' TEXT ', focused ? `${accent}${inv}${bold}` : `${bold}${accent}`).put('  ');
+    bar.put(`${w < 90 ? '' : 'sentence '}${(focused ? text.cursor.sentence : at) + 1}/${sentences.length}`, dim);
+    if (state === 'paused') bar.put('  paused', `${bold}${fg([255, 200, 60])}`);
+    if (focused && (text.typing || text.note)) bar.put(`  ${text.typing || text.note}`, bold);
+    if (control) {
+      const button = (key: string, label: string, press: () => void) => {
+        bar.put('   ').put(` ${key} `, inv, { click: press }).put(` ${label}`, '', { click: press });
+      };
+      const send = (c: Control) => () => { text.following = true; control(c); };
+      if (focused) {
+        button('esc', 'pause', () => control('pause'));
+        button('enter', 'play here', send({ to: text.cursor.sentence, word: text.cursor.word }));
+        button('^W j', 'prompt', () => text.blur());
+      } else {
+        if (state === 'speaking') button('esc', 'pause', send('pause'));
+        else button('enter', 'play', send('toggle'));
+        button('^W k', 'cursor', () => text.focus(script));
+        button('←', 'back', send('previous'));
+        button('↓', 'again', send('repeat'));
+        button('→', 'skip', send('next'));
+      }
+    }
+
+    // the word the voice is on: underlined until the step has been said
+    const said = sentences[at] ?? '';
+    const from = colOf(said, script.word());
+    const to = from + (said.slice(from).split(' ')[0]?.length ?? 0);
     const rows = [bar.out];
     view.rows.forEach((row, i) => {
-      const here = row.sentence === at;
+      const { sentence } = row;
+      const here = sentence === at;
       const edge = (i === 0 && view.above) || (i === view.rows.length - 1 && view.below);
       const sign = here ? `${bold}${accent}▌${reset}` : edge ? `${dim}${i ? '↓' : '↑'}${reset}` : ' ';
       // said: plain; still to come: dim, but there to be read
-      const style = here ? `${bold}${fg([255, 255, 255])}` : row.sentence !== undefined && row.sentence < at ? fg([200, 200, 210]) : fg([130, 130, 145]);
-      const to = row.sentence;
-      if (control && to !== undefined) this.zones.add({ x: 0, y: y + rows.length, w, h: 1, click: () => control({ to }) });
-      rows.push(` ${sign}  ${style}${row.text}${reset}`);
+      const style = here ? `${bold}${fg([255, 255, 255])}` : sentence !== undefined && sentence < at ? fg([200, 200, 210]) : fg([130, 130, 145]);
+      let line = '';
+      let last = '';
+      [...row.text].forEach((ch, col) => {
+        const letter = row.start + col;
+        const lit = here && state !== 'done' && letter >= from && letter < to;
+        const under = cursor?.row === i && cursor.col === col;
+        const paint = `${style}${lit ? `${accent}${ESC}4m` : ''}${under ? inv : ''}`;
+        if (paint !== last) line += `${reset}${paint}`;
+        line += ch;
+        last = paint;
+      });
+      if (control && sentence !== undefined) {
+        this.zones.add({ x: 0, y: y + rows.length, w, h: 1, click: ({ x }) => {
+          // a click plays from the word under the pointer
+          const col = Math.max(0, Math.min(row.text.length - 1, x - 4));
+          text.following = true;
+          control({ to: sentence, word: wordOf(sentences[sentence], row.start + col) });
+        } });
+      }
+      rows.push(` ${sign}  ${line}${reset}`);
     });
     while (rows.length < hgt) rows.push('');
     return rows;
   }
+
 
   /** Answer a question, from the keyboard or a click (a click on a stale frame does nothing). */
   private choose(d: Extract<Dialog, { kind: 'choice' }>, answer: string) {
@@ -456,14 +538,14 @@ export class TUI {
 
   /** True when the keyboard belongs to the files or diff window, or to the settings page, rather than the prompt. */
   private paneFocused(): boolean {
-    if (this.settings?.open) return true;
+    if (this.settings?.open || this.textActive()) return true;
     const d = this.diff;
     return !!d?.open && d.pane !== 'prompt' && !this.reading();
   }
 
   /** True when the next key goes to the diff pane: one of its windows is focused, or ctrl+w is pending. */
   private windowHasKeys(): boolean {
-    return !this.reading() && (this.diff?.pending === '^W' || this.paneFocused());
+    return !this.reading() && (this.chord || this.diff?.pending === '^W' || this.paneFocused());
   }
 
   /**
@@ -496,6 +578,8 @@ export class TUI {
     const meter = '▮'.repeat(Math.round(lvl * 12)).padEnd(12, '▯');
     const head = ` ${bold}${fg(hsl(hue))}DJ CLAUDE CODE${reset}  ${dim}phase${reset} ${bold}${this.phase}${reset}  ${dim}bpm${reset} ${this.bpm}  ${dim}bar${reset} ${this.bar}${this.section ? `  ${dim}§${reset} ${this.section}` : ''}  ${dim}◐ ${this.visual?.scene ?? this.sceneName}${reset}  ${fg(hsl(hue + 120))}${meter}${reset}${this.busy ? `  ${fg([255, 200, 60])}● working${reset}` : ''}`;
     this.zones.clear();
+    // the lesson text gives the keyboard up when the lesson ends, or when another window takes it
+    if (!this.script || (this.diff?.open && this.diff.pane !== 'prompt')) this.lessonText.blur();
     // usage sits at the right end of the header, or takes a row of its own when there is no room
     const usage = this.drawUsage();
     const gap = w - visLen(head) - visLen(usage) - 1;
@@ -649,7 +733,8 @@ export class TUI {
     const away = this.paneFocused();
     // the prompt wears the same badge as the FILES and DIFF windows: lit when it has the keyboard
     const label = ' PROMPT ';
-    const chord = this.diff?.pending === '^W' ? ' ^W… h files · l diff · k up · j prompt ' : '';
+    const chord = this.chord ? ' ^W… k up · j prompt · h files · l diff '
+      : this.diff?.pending === '^W' ? ' ^W… h files · l diff · k up · j prompt ' : '';
     const badge = `${away ? dim : `${fg(hsl(hue))}${inv}${bold}`}${label}${reset}`;
     const rows = [`${badge}${bold}${chord}${reset}${dim}${'─'.repeat(Math.max(0, w - label.length - chord.length))}${reset}`];
     const m = this.mode;
@@ -661,7 +746,7 @@ export class TUI {
       rows.push(` ${modeTag}${extra}`);
     };
     // while the pane or the settings page has the keyboard, clicking the prompt takes it back
-    const takeBack = () => { if (this.settings) this.settings.open = false; this.diff?.setPane('prompt'); };
+    const takeBack = () => { if (this.settings) this.settings.open = false; this.lessonText.blur(); this.diff?.setPane('prompt'); };
     if (m.kind === 'permission') {
       // show the whole command: nobody should approve what they cannot read
       const what = wrap(m.what, w - 10);
@@ -677,7 +762,7 @@ export class TUI {
       answer('y', 'yes', 'yes');
       if (m.always) answer('a', 'yes, don\'t ask again', 'always');
       answer('n', 'no', 'no');
-      if (away) line.put(`${this.settings?.open ? 'in settings' : `in the ${this.diff!.pane} window`}: click, or esc to answer with a key`, dim);
+      if (away) line.put(`${this.settings?.open ? 'in settings: click, or esc' : `in the ${this.textActive() ? 'lesson text' : `${this.diff!.pane} window`}: click, or ctrl+w j`} to answer with a key`, dim);
       rows.push(line.out);
       pushMode();
       return rows;
@@ -685,7 +770,8 @@ export class TUI {
     const maxRows = Math.max(1, Math.min(12, Math.floor(h / 3)));
     const on = t % 1.2 < 0.8; // slow blink, mostly on
     const cursor = (ch: string) => (on && !away ? `${inv}${ch}${reset}` : ch);
-    const placeholder = away ? (m.kind === 'choice' ? 'esc, then a number or type to answer' : this.settings?.open ? 'esc to type' : 'esc, i or ctrl+w j to type')
+    const back = this.settings?.open ? 'esc' : 'i or ctrl+w j';
+    const placeholder = away ? (m.kind === 'choice' ? `${back}, then a number or type to answer` : `${back} to type`)
       : m.kind === 'choice' ? 'type an answer…' : 'talk to the DJ…  (/ for commands)';
     const box = this.editor.render(w - 5, maxRows, cursor, `${dim} ${placeholder}${reset}`);
     const pal = this.palette();
@@ -724,7 +810,7 @@ export class TUI {
       pushMode();
     } else {
       box.forEach((l, i) => { zones.add({ x: 0, y: rows.length, w, click: takeBack }); rows.push(` ${i === 0 ? `${fg(hsl(hue))}❯${reset}` : ' '} ${l}`); });
-      pushMode(` ${dim}· enter send · shift/alt+enter or \\⏎ newline · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+w hjkl windows · ctrl+c quit${reset}`);
+      pushMode(` ${dim}· enter send · shift/alt+enter or \\⏎ newline · ctrl+x stop · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+w hjkl windows · ctrl+c quit${reset}`);
     }
     return rows;
   }

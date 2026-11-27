@@ -11,10 +11,10 @@
 // steps and resumes.
 
 import { SKETCH_WIDTH, type Sketch, type Spot } from './board.ts';
-import { CODE_LINES, apply, checkAction, checkScene, start, wrap, type Action, type Scene, type State, type Thing } from './picture/scene.ts';
+import { CODE_LINES, apply, between, checkAction, checkScene, duration, start, wrap,type Action, type Scene, type State, type Thing } from './picture/scene.ts';
 import { Narration, type Script } from './narration.ts';
 import type { Trail } from './trail.ts';
-import type { Line } from './voice/mc.ts';
+import type { Line, Timing } from './voice/mc.ts';
 
 export type CodeRef = Spot & { file: string };
 export interface PictureRef { title: string; scene: Scene }
@@ -102,14 +102,14 @@ export interface Classroom {
   locate(slide: Slide, states?: State[]): Promise<unknown>;
   /** Put the step's code, drawing or picture (in this state) on the board; none: clear the board. */
   show(slide: Slide | undefined, caption: string, state?: State, trail?: Trail): Promise<unknown>;
-  /** Do something on the picture that is showing. */
-  act(action: Action): void;
+  /** Do something on the picture that is showing; its movement follows `clock` (seconds since it began), if given. */
+  act(action: Action, clock?: () => number): void;
   /** Put the picture that is showing straight into this state. */
   pose(state: State): void;
   /** The step's text, to be kept on screen, and where the voice is in it. */
   script(script: Script): void;
-  /** `started` is called as each line begins to sound; `next` is what will likely be said after. */
-  speak(lines: Line[], started: (index: number) => void, next?: Line[]): Promise<unknown>;
+  /** `started` is called as each line begins to sound; `next` is what will likely be said after; `from` is the word of the first line to start at. */
+  speak(lines: Line[], started: (index: number, timing?: Timing) => void, next?: Line[], from?: number): Promise<unknown>;
   /** Cut the voice. */
   hush(): void;
   /** Offer choices (one keypress) or a typed reply. null: interrupted. */
@@ -257,14 +257,19 @@ export class Lesson {
       // the controls are up while the voice is still talking: no need to wait for the end
       const lines = linesOf(step);
       const after = this.steps[this.at + 1];
-      const picture = slide && isPicture(slide);
+      const picture = slide && isPicture(slide) ? slide : undefined;
       const narration = new Narration(lines, {
-        speak: (some, started) => room.speak(some, started, after && linesOf(after)),
+        speak: (some, from, started) => room.speak(some, started, after && linesOf(after), from),
         hush: () => room.hush(),
-        rewind: (i) => {
-          if (picture) room.pose(step.say.slice(0, i).reduce((s, line) => (line.do ? apply(s, line.do) : s), state!));
+        rewind: (i, seconds) => {
+          if (!picture) return;
+          const before = step.say.slice(0, i).reduce((s, line) => (line.do ? apply(s, line.do) : s), state!);
+          const action = step.say[i]?.do;
+          if (seconds === undefined || !action) return room.pose(before);
+          const length = duration(action);
+          room.pose(length ? between(picture.scene, before, action, seconds / length) : apply(before, action));
         },
-        act: (i) => { const action = step.say[i]?.do; if (action) room.act(action); },
+        act: (i, clock) => { const action = step.say[i]?.do; if (action) room.act(action, clock); },
         show: (script) => room.script(script),
       });
       narration.play();

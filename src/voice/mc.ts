@@ -29,7 +29,20 @@ export type MCEvent =
   | { type: 'line'; text: string; index: number; total: number; bars: number }
   | { type: 'done' };
 
-type Clip = { audio: Float32Array; rate: number; harmony?: Float32Array };
+/** Where the voice is in a lesson sentence that has started to sound. */
+export interface Timing {
+  /** the second where each written word starts; empty: unknown */
+  words: number[];
+  /** seconds the whole sentence lasts */
+  length: number;
+  /** seconds into the sentence, by the clock of the sound itself */
+  heard(): number;
+}
+
+/** `words`: when asked for, the second where each word starts. */
+type Clip = { audio: Float32Array; rate: number; harmony?: Float32Array; words?: number[] };
+/** Sound kept before the word we start from, and the fade that hides the cut, seconds. */
+const LEAD_SEC = 0.03, FADE_SEC = 0.01;
 const semitones = (n: number) => Math.pow(2, n / 12);
 
 /** Speaking speed of lessons: a bit under normal. */
@@ -73,7 +86,7 @@ export class MC {
       this.worker.once('error', rej);
       this.worker.on('message', (m) => {
         if (m.type === 'ready') res((this.voices = m.voices));
-        else if (m.type === 'audio') this.waiting.get(m.id)?.res({ audio: m.audio, rate: m.rate, harmony: m.harmony });
+        else if (m.type === 'audio') this.waiting.get(m.id)?.res({ audio: m.audio, rate: m.rate, harmony: m.harmony, words: m.words });
         else if (m.type === 'error') this.waiting.get(m.id)?.rej(new Error(m.error));
         if (m.id) this.waiting.delete(m.id);
       });
@@ -82,11 +95,11 @@ export class MC {
 
   emit(e: MCEvent) { for (const l of this.listeners) l(e); }
 
-  synth(text: string, voice: string, speed: number): Promise<Clip> {
+  synth(text: string, voice: string, speed: number, timed = false): Promise<Clip> {
     const id = this.nextId++;
     return new Promise((res, rej) => {
       this.waiting.set(id, { res, rej });
-      this.worker.postMessage({ id, text, voice, speed });
+      this.worker.postMessage({ id, text, voice, speed, timed });
     });
   }
 
@@ -144,8 +157,10 @@ export class MC {
   /** Perform lines on the beat, after anything already queued. Resolves once the last line has finished sounding.
    *  `filler`: background ad-libs; dropped the moment a real performance arrives.
    *  `lesson`: no beat to keep: one clear voice at an easy pace, with a breath after each sentence.
-   *  `next` (lessons): what will probably be said after this, synthesized early so it starts at once. */
-  perform(lines: Line[], opts: { speed?: number; filler?: boolean; lesson?: boolean; next?: Line[]; started?: (index: number) => void } = {}): Promise<void> {
+   *  `next` (lessons): what will probably be said after this, synthesized early so it starts at once.
+   *  `from` (lessons): the word of the first line to start at.
+   *  `started`: a line begins to sound; lessons also say where the voice is in it. */
+  perform(lines: Line[], opts: { speed?: number; filler?: boolean; lesson?: boolean; next?: Line[]; from?: number; started?: (index: number, timing?: Timing) => void } = {}): Promise<void> {
     if (!opts.filler && this.fillerOnly && this.pending) this.stop();
     this.fillerOnly = !!opts.filler && (this.pending === 0 || this.fillerOnly);
     const gen = this.abortGen;
@@ -164,7 +179,7 @@ export class MC {
     const key = `${voice}|${speed}|${text}`;
     let clip = this.recited.get(key);
     if (!clip) {
-      clip = this.synth(text, voice, speed);
+      clip = this.synth(text, voice, speed, true);
       clip.catch(() => this.recited.delete(key));
       this.recited.set(key, clip);
       if (this.recited.size > RECITED) this.recited.delete(this.recited.keys().next().value!);
@@ -173,7 +188,7 @@ export class MC {
   }
 
   /** A lesson: sentences are never squeezed, bent onto the bar grid or dirtied. */
-  private async reciteNow(lines: Line[], opts: { next?: Line[]; started?: (index: number) => void }, gen: number): Promise<void> {
+  private async reciteNow(lines: Line[], opts: { next?: Line[]; from?: number; started?: (index: number, timing?: Timing) => void }, gen: number): Promise<void> {
     await this.ready;
     const engine = this.deck.engine;
     const request = (l: Line) => {
@@ -194,13 +209,29 @@ export class MC {
       const clip = await now.clip;
       if (gen !== this.abortGen) return;
       const start = Math.max(engine.frame + Math.round(0.1 * SR), free);
-      const voice = makeSampleVoice(clip.audio, clip.rate, start, { rate: now.pitch, lofi: 0, gain: 0.9 * now.level });
+      // starting in the middle: cut the sound just before the word, and fade in over the cut
+      const word = i === 0 ? clip.words?.[opts.from ?? 0] : undefined;
+      const cut = word !== undefined && opts.from ? Math.max(0, Math.round((word - LEAD_SEC) * clip.rate)) : 0;
+      let audio = clip.audio;
+      if (cut) {
+        audio = clip.audio.slice(cut);
+        const fade = Math.min(audio.length, Math.round(FADE_SEC * clip.rate));
+        for (let k = 0; k < fade; k++) audio[k] *= k / fade;
+      }
+      const voice = makeSampleVoice(audio, clip.rate, start, { rate: now.pitch, lofi: 0, gain: 0.9 * now.level });
       engine.add(voice);
       end = start + voice.length;
       free = end + Math.round(BREATH_SEC * SR);
+      // times as heard: a voice played higher is also played faster
+      const skipped = cut / clip.rate / now.pitch;
+      const timing: Timing = {
+        words: (clip.words ?? []).map((w) => w / now.pitch),
+        length: clip.audio.length / clip.rate / now.pitch,
+        heard: () => skipped + Math.max(0, engine.frame - start) / SR,
+      };
       setTimeout(() => {
         if (gen !== this.abortGen) return;
-        opts.started?.(i);
+        opts.started?.(i, timing);
         this.emit({ type: 'line', text: lines[i].text, index: i, total: lines.length, bars: 1 });
       }, Math.max(0, ((start - engine.frame) / SR) * 1000));
     }
