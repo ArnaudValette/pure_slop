@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // DJ CLAUDE CODE: a Claude Code session whose interface is a live techno set.
 //
 // Usage: dj-claude [--cwd <dir>] [--model <id|alias>] [--no-soundcheck] [--silent] [--record out.wav] [--permission-mode <mode>]
@@ -107,7 +108,7 @@ vj.onStatus = (m) => ui.log(`\x1b[2m${m}\x1b[0m`);
 
 // ── settings: what the human chose, pushed into the running app ──────────
 // The small models are on unless switched off (band: every phase's loop; hype: a fraction of a cent
-// per long turn; digger: ~$0.0013 per dig, ~$0.25/h; VJ: words, drawings and scenes).
+// per turn; digger: ~$0.0013 per dig, ~$0.25/h; VJ: words, drawings and scenes).
 if (flag('--soft')) store.override('mood', 'soft');
 if (flag('--focus')) store.override('mood', 'focus');
 if (flag('--lullaby')) store.override('lullaby', true);
@@ -166,7 +167,7 @@ function toggleSettings(tab?: Tab) {
 
 deck.listeners.push((e) => {
   if (e.type === 'bar') { ui.newBar(e.bar); vj.onBar(e.bar, deck.phase, turnActive); if (deck.mood === 'focus') guide.onBar(deck.phase);
-    else if (turnActive) hype.onBar(deck.phase, deck.barSeconds()); }
+    else if (!engine.muted && !teaching) hype.onBar(deck.phase, deck.barSeconds()); } // never over a lesson
   else if (e.type === 'phase') { ui.setPhase(e.loop && e.loop.phase !== e.phase ? `${e.phase} (${e.loop.phase})` : e.phase); ui.bpm = deck.bpm; }
   else if (e.type === 'section') {
     ui.section = e.section.name === 'groove' && deck.evolver.effective <= 0 ? '' : e.section.name;
@@ -535,7 +536,7 @@ const local: (Command & { run: (args: string, typed: string) => void | Promise<v
     else if (a) digger.model = a;
     say(`digger ${digger.enabled ? 'on' : 'off'} · ${digger.model} · every ${digger.everySec}s · crate ${digger.crateSize}${deck.current ? ` (${deck.phase}: ${deck.current.patterns.length})` : ''} · ${digger.dug} dug / ${digger.calls} calls / ${digger.failed} failed · $${digger.costUsd.toFixed(4)}`);
   } },
-  { name: 'hype', argumentHint: '[on|off|<model>|<bars>]', description: 'Hype man: a tiny model ad-libs over long busy stretches', source: 'dj', run: (a) => {
+  { name: 'hype', argumentHint: '[on|off|<model>|<bars>]', description: 'Hype man: a tiny model ad-libs over every phase', source: 'dj', run: (a) => {
     if (a === 'on' || a === 'off') store.set('hype', a === 'on');
     else if (/^\d+$/.test(a)) store.set('hypeBars', clamp(Number(a), 2, 32));
     else if (a) hype.model = a;

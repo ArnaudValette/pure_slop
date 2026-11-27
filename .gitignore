@@ -3,5 +3,5 @@ node_modules/
 *.wav
 .scratch/
 CLAUDE.local.md
-bin/
+dist/
 PLAN.md

@@ -26,7 +26,9 @@ export class WorkerPainter implements Painter {
 
   private run(job: Record<string, unknown>): Promise<any> {
     if (!this.worker) {
-      const worker = (this.worker = new Worker(new URL('./worker.ts', import.meta.url)));
+      // The build rewrites .ts imports to .js, but not paths inside URLs: follow our own extension.
+      const entry = import.meta.url.endsWith('.ts') ? './worker.ts' : './worker.js';
+      const worker = (this.worker = new Worker(new URL(entry, import.meta.url)));
       worker.on('message', (m) => {
         const w = this.waiting.get(m.id);
         this.waiting.delete(m.id);

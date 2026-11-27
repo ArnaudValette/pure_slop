@@ -107,7 +107,7 @@ export function sanitize(raw: unknown): Settings {
   s.permissionMode = SAVED_MODES.find((m) => m === raw.permissionMode) ?? s.permissionMode;
   // settings saved before there were three moods only knew `soft`
   s.mood = MOODS.find((m) => m === raw.mood) ?? (raw.soft === true ? 'soft' : s.mood);
-  const strings = (v: unknown) =>(Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
   s.mutes = strings(raw.mutes);
   s.pool = strings(raw.pool);
   if (isObject(raw.faders)) {

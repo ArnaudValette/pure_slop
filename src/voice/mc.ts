@@ -57,7 +57,9 @@ export class MC {
   constructor(deck: Deck) {
     this.deck = deck;
     // Capture the worker's stdout/stderr (model loading chatter) instead of letting it scribble over the TUI.
-    this.worker = new Worker(new URL('./tts-worker.ts', import.meta.url), { stdout: true, stderr: true });
+    // The build rewrites .ts imports to .js, but not paths inside URLs: follow our own extension.
+    const entry = import.meta.url.endsWith('.ts') ? './tts-worker.ts' : './tts-worker.js';
+    this.worker = new Worker(new URL(entry, import.meta.url), { stdout: true, stderr: true });
     this.worker.stdout.resume();
     this.worker.stderr.resume();
     this.ready = new Promise((res, rej) => {
