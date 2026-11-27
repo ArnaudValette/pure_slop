@@ -10,6 +10,8 @@ export interface Zone {
   click?: (at: Point) => void;
   /** held and moved: keeps going to this zone even when the pointer leaves it */
   drag?: (at: Point) => void;
+  /** the button came up after a press on a zone that can be dragged */
+  release?: () => void;
   /** -1 up, 1 down */
   wheel?: (dir: -1 | 1, at: Point) => void;
 }
@@ -37,8 +39,8 @@ export class Strip {
 
 export class Zones {
   private list: Zone[] = [];
-  /** the zone being dragged, by its position: the next frames rebuild the zone objects */
-  private held?: { x: number; y: number };
+  /** the zone being dragged, found again by its position: the next frames rebuild the zone objects */
+  private held?: Zone;
 
   clear() { this.list = []; }
   add(z: Zone) { this.list.push(z); }
@@ -53,16 +55,20 @@ export class Zones {
 
   handle(e: MouseEvent) {
     const local = (z: { x: number; y: number }) => ({ x: e.x - z.x, y: e.y - z.y });
-    if (e.kind === 'up') { this.held = undefined; return; }
+    const held = this.held;
+    const current = held && this.list.findLast((z) => z.drag && z.x === held.x && z.y === held.y);
+    if (e.kind === 'up') {
+      this.held = undefined;
+      (current ?? held)?.release?.();
+      return;
+    }
     if (e.kind === 'drag') {
-      const held = this.held;
-      const z = held && this.list.findLast((z) => z.drag && z.x === held.x && z.y === held.y);
-      z?.drag?.(local(z));
+      current?.drag?.(local(current));
       return;
     }
     if (e.kind === 'down') {
       const z = this.at(e.x, e.y, 'click');
-      this.held = z?.drag ? { x: z.x, y: z.y } : undefined;
+      this.held = z?.drag ? z : undefined;
       z?.click?.(local(z));
       return;
     }

@@ -18,6 +18,8 @@ import { MODES } from './permissions.ts';
 import { until, type Usage, type Window } from './usage.ts';
 import { Zones, Strip, type Zone } from './mouse.ts';
 import type { SettingsPage } from './settings-page.ts';
+import { Transcript } from './transcript.ts';
+import { copyToClipboard } from './clipboard.ts';
 
 const ESC = '\x1b[';
 const W = () => process.stdout.columns || 100;
@@ -98,7 +100,11 @@ export class TUI {
   private mouse = true;
   private running = false;
   lyric = { prev: '', cur: '', at: 0 };
-  transcript: string[] = [];
+  transcript = new Transcript();
+  /** where a mouse selection goes */
+  copy: (text: string) => void = copyToClipboard;
+  /** "copied", shown for a moment on the line above the transcript */
+  private copied = { chars: 0, at: 0 };
   editor = new Editor();
   private keys = new KeyReader();
   mode: InputMode = { kind: 'prompt' };
@@ -185,10 +191,7 @@ export class TUI {
     process.stdin.setRawMode?.(false);
   }
 
-  log(line: string) {
-    for (const l of line.split('\n')) this.transcript.push(l);
-    this.transcript = this.transcript.slice(-300);
-  }
+  log(line: string) { this.transcript.push(line); }
 
   newBar(bar: number) {
     this.bar = bar;
@@ -273,6 +276,7 @@ export class TUI {
 
   private handleKey(k: Key) {
     if (k.t === 'mouse') return this.zones.handle(k);
+    if (k.t !== 'ignore') this.transcript.unselect(); // the highlight lasts until the next key
     // quit, silence (ctrl+s, tab), ctrl+g and ctrl+o work from every window
     if (k.t === 'ctrl') {
       if (k.c === 'c') return this.onQuit();
@@ -330,6 +334,7 @@ export class TUI {
       if (!this.editor.enter()) return; // "\" + enter → newline
       if (!this.editor.text.trim()) return;
       const text = this.editor.take().trim();
+      this.transcript.follow(); // whatever was said, show what comes next
       // slash commands stay commands while a question is open
       if (m.kind === 'choice' && !/^\/[^\s/]+(\s|$)/.test(text)) { this.next(); this.log(`  ↳ you: ${text}`); m.resolve(text); }
       else this.onSubmit(text);
@@ -352,6 +357,7 @@ export class TUI {
   /** Run the highlighted (or clicked) palette command. */
   private runCommand(name: string) {
     this.editor.clear(); this.editor.insert(`/${name}`);
+    this.transcript.follow();
     this.onSubmit(this.editor.take());
   }
 
@@ -465,11 +471,16 @@ export class TUI {
       rows.push('');
       rows.push(center(`${dim}${this.lyric.prev}${reset}`, w));
       rows.push(center(`${bold}${fg(hsl(hue + 200, 1, 0.45 + glow * 0.3))}${this.lyric.cur ? `♪ ${this.lyric.cur} ♪` : ''}${reset}`, w));
-      rows.push(`${dim}${'─'.repeat(w)}${reset}`);
-
-      // transcript
-      const lines = this.transcript.flatMap((l) => wrap(l, w - 2)).slice(-logH);
-      while (lines.length < logH) lines.unshift('');
+      // transcript: the wheel scrolls it, a drag selects and copies
+      this.transcript.tick();
+      const lines = this.transcript.render(w - 2, logH);
+      rows.push(this.drawDivider(rows.length, w));
+      const chat = this.transcript;
+      this.zones.add({ x: 0, y: rows.length, w, h: logH,
+        wheel: (d) => chat.scroll(d * 3),
+        click: ({ x, y }) => chat.press(x - 1, y),
+        drag: ({ x, y }) => chat.drag(x - 1, y),
+        release: () => this.copySelection() });
       rows.push(...lines.map((l) => ` ${l}`));
     }
 
@@ -483,6 +494,25 @@ export class TUI {
     if (out === this.lastFrame) return;
     this.lastFrame = out;
     process.stdout.write(`${ESC}?2026h${out}${ESC}?2026l`);
+  }
+
+  private copySelection() {
+    const text = this.transcript.release();
+    if (!text.trim()) return;
+    this.copy(text);
+    this.copied = { chars: [...text].length, at: Date.now() };
+  }
+
+  /** The line above the transcript, which also says what was copied and what is out of sight below. */
+  private drawDivider(y: number, w: number): string {
+    const line = new Strip(this.zones, y);
+    const note = Date.now() - this.copied.at < 2500 ? ` ✓ copied ${this.copied.chars} characters ` : '';
+    const below = this.transcript.below;
+    const back = below ? ` ↓ ${below} more below · click for the latest ` : '';
+    const rule = (n: number) => '─'.repeat(Math.max(0, n));
+    line.put(rule(2), dim).put(note, fg([120, 220, 150]));
+    line.put(rule(w - 2 - line.col - back.length), dim).put(back, inv, { click: () => this.transcript.follow() });
+    return line.put(rule(w - line.col), dim).out;
   }
 
   /** The button bar, wrapped onto as many rows as the width asks for. */

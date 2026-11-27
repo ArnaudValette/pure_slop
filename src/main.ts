@@ -346,7 +346,8 @@ const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
   { name: 'help', description: 'List commands and keys', source: 'dj', run: () => {
     say('commands: ' + ui.commands.map((c) => `/${c.name}`).join(' '));
     say('keys: shift+tab permission mode · enter send · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t soft/energetic · ctrl+g diff · ctrl+c quit');
-    say('mouse: the buttons, answers and settings are clickable, the wheel scrolls · shift+drag selects text (or /mouse off)');
+    say('mouse: the buttons, answers and settings are clickable, the wheel scrolls');
+    say('chat text: wheel scrolls · drag selects and copies · double-click a word, triple-click a line · shift+drag for the terminal\'s own selection');
     say('windows (files, diff, prompt): ctrl+w h/j/k/l move, from anywhere · ctrl+w w cycle · esc back to prompt');
     say('files / diff (vim): j k h l 0 $ · gg G :42 · ctrl+d/u ctrl+f/b ctrl+e/y · H M L zz zt zb');
     say('files / diff: ]c [c hunk · ]f [f file · / n N search · i back to prompt · q close');
@@ -453,7 +454,7 @@ const local: (Command & { run: (args: string) => void | Promise<void> })[] = [
     say(`vj ${vj.enabled ? 'on' : 'off'} · ${vj.model} · new words every ${vj.every} bars · ${vj.shown} shown / ${vj.bred} scenes bred / ${vj.calls} calls / ${vj.failed} failed · $${vj.costUsd.toFixed(4)}`);
   } },
   { name: 'diff', argumentHint: '[file]', description: 'Show / hide what changed since HEAD (ctrl+g)', source: 'dj', run: (a) => toggleDiff(a || undefined) },
-  { name: 'cls', description: 'Clear the transcript panel', source: 'dj', run: () => { ui.transcript = []; } },
+  { name: 'cls', description: 'Clear the transcript panel', source: 'dj', run: () => ui.transcript.clear() },
 ];
 let remoteCommands: Command[] = [];
 let hiddenCommands = new Set<string>();
