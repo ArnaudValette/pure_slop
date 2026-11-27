@@ -1,0 +1,6 @@
+node_modules/
+.cache/
+*.wav
+.scratch/
+CLAUDE.local.md
+bin/

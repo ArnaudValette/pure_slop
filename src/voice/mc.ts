@@ -1,0 +1,216 @@
+// The MC: turns lines of lyrics into vocals locked to the bar grid.
+// Each line is synthesized ahead of time (pipelined), then dropped on a bar line.
+// A line that is longer than a bar gets sped up a little, or spans two bars.
+
+import { Worker } from 'node:worker_threads';
+import { SR, type Voice } from '../audio/engine.ts';
+import { PLAIN_VOICE, type VoiceTweak } from '../settings.ts';
+import { makeSampleVoice } from '../audio/synth.ts';
+import type { Deck } from '../music/deck.ts';
+import { parseMelody, harmonize, words } from './sing.ts';
+import type { SungWord } from './tts-worker.ts';
+
+export interface Line {
+  text: string;
+  voice?: string;
+  /** 'rap' (default): one voice, tight. 'hook': doubled voices, wider — for questions and refrains.
+   *  'croon': soft female voice, clean (barely any lo-fi), for lullabies. */
+  style?: 'rap' | 'hook' | 'whisper' | 'croon';
+  /** croon only: add a second, quieter female voice (chorus lines). */
+  harmony?: boolean;
+  /** Sing it on pitch: one token per word, "note[,note][:beats]", e.g. "e4 g4 a4,g4:2 c5:3".
+   *  "-" leaves a word spoken. Without a melody the line is spoken/rapped. */
+  melody?: string;
+  /** key of the melody ("C major", "A minor"): harmony lines move in diatonic thirds */
+  key?: string;
+}
+
+export type MCEvent =
+  | { type: 'line'; text: string; index: number; total: number; bars: number }
+  | { type: 'done' };
+
+type Clip = { audio: Float32Array; rate: number; harmony?: Float32Array };
+const semitones = (n: number) => Math.pow(2, n / 12);
+
+export class MC {
+  private worker: Worker;
+  private nextId = 1;
+  private waiting = new Map<number, { res: (c: Clip) => void; rej: (e: Error) => void }>();
+  ready: Promise<string[]>;
+  defaultVoice = 'am_michael';
+  hookVoice = 'af_heart';
+  croonVoice = 'af_heart';
+  harmonyVoice = 'af_bella';
+  /** Every voice the model offers, known once it has loaded. */
+  voices: string[] = [];
+  /** May a line ask for this voice by name? (the settings page's voice pool) */
+  allows: (voice: string) => boolean = () => true;
+  /** How the human bent a voice: volume, speed, pitch, lo-fi. */
+  tweakOf: (voice: string) => VoiceTweak = () => PLAIN_VOICE;
+  listeners: ((e: MCEvent) => void)[] = [];
+  /** Cuts the current performance (user hit stop / skip). */
+  private abortGen = 0;
+
+  private deck: Deck;
+  constructor(deck: Deck) {
+    this.deck = deck;
+    // Capture the worker's stdout/stderr (model loading chatter) instead of letting it scribble over the TUI.
+    this.worker = new Worker(new URL('./tts-worker.ts', import.meta.url), { stdout: true, stderr: true });
+    this.worker.stdout.resume();
+    this.worker.stderr.resume();
+    this.ready = new Promise((res, rej) => {
+      this.worker.once('error', rej);
+      this.worker.on('message', (m) => {
+        if (m.type === 'ready') res((this.voices = m.voices));
+        else if (m.type === 'audio') this.waiting.get(m.id)?.res({ audio: m.audio, rate: m.rate, harmony: m.harmony });
+        else if (m.type === 'error') this.waiting.get(m.id)?.rej(new Error(m.error));
+        if (m.id) this.waiting.delete(m.id);
+      });
+    });
+  }
+
+  emit(e: MCEvent) { for (const l of this.listeners) l(e); }
+
+  synth(text: string, voice: string, speed: number): Promise<Clip> {
+    const id = this.nextId++;
+    return new Promise((res, rej) => {
+      this.waiting.set(id, { res, rej });
+      this.worker.postMessage({ id, text, voice, speed });
+    });
+  }
+
+  /** Cut everything on the mic. Aborted runs wind down on their own; whatever comes next doesn't wait for them. */
+  /** Sing a line: per-word notes and beat positions → one rendered buffer (+ optional harmony). */
+  singLine(line: Line, voice: string, beatSec: number): { clip: Promise<Clip>; bars: number } {
+    const ws = words(line.text);
+    const mel = parseMelody(line.melody ?? '');
+    const sung: SungWord[] = [];
+    let beat = 0;
+    let last = mel.find((m) => m.notes.length)?.notes ?? [64];
+    for (let i = 0; i < ws.length; i++) {
+      const m = mel[i] ?? { notes: last, beats: 1 };
+      if (m.notes.length) last = m.notes;
+      const dur = m.beats * beatSec * 0.94;
+      sung.push({ text: ws[i], notes: m.notes, at: beat * beatSec, dur,
+        harmony: line.harmony && m.notes.length ? harmonize(m.notes, line.key) : undefined });
+      beat += m.beats;
+    }
+    const bars = Math.max(1, Math.ceil(beat / 4 - 1e-6));
+    const id = this.nextId++;
+    const clip = new Promise<Clip>((res, rej) => {
+      this.waiting.set(id, { res, rej });
+      this.worker.postMessage({ id, kind: 'sing', words: sung, voice, speed: this.tweakOf(voice).speed, length: bars * 4 * beatSec + 0.5 });
+    });
+    return { clip, bars };
+  }
+
+  stop() { this.abortGen++; this.deck.engine.cut('vocal'); this.queue = Promise.resolve(); }
+
+  private audition?: Voice;
+  private auditions = 0;
+  /** Hear a voice as it is set now: right away, outside the performance queue (one at a time). */
+  async preview(voice: string, text = 'Check, one two, this is how I sound.'): Promise<void> {
+    const mine = ++this.auditions;
+    await this.ready;
+    const t = this.tweakOf(voice);
+    const clip = await this.synth(text, voice, (1.1 * t.speed) / semitones(t.pitch));
+    if (mine !== this.auditions) return; // another one was asked for meanwhile
+    const engine = this.deck.engine;
+    engine.voices = engine.voices.filter((v) => v !== this.audition);
+    this.audition = makeSampleVoice(clip.audio, clip.rate, engine.frame, { rate: semitones(t.pitch), lofi: Math.min(1, 0.3 * t.grit), gain: t.level });
+    engine.add(this.audition);
+  }
+
+  private queue: Promise<void> = Promise.resolve();
+  /** performances queued or sounding */
+  private pending = 0;
+  /** the only thing on the mic is filler (hype man): any real performance cuts it */
+  private fillerOnly = false;
+  /** when the mic last went quiet (ms epoch) */
+  quietSince = Date.now();
+  get idle() { return this.pending === 0; }
+
+  /** Perform lines on the beat, after anything already queued. Resolves once the last line has finished sounding.
+   *  `filler`: background ad-libs; dropped the moment a real performance arrives. */
+  perform(lines: Line[], opts: { speed?: number; filler?: boolean } = {}): Promise<void> {
+    if (!opts.filler && this.fillerOnly && this.pending) this.stop();
+    this.fillerOnly = !!opts.filler && (this.pending === 0 || this.fillerOnly);
+    const gen = this.abortGen;
+    this.pending++;
+    const run = this.queue.then(() => (gen === this.abortGen ? this.performNow(lines, opts, gen) : undefined));
+    const settle = () => { if (--this.pending === 0) { this.fillerOnly = false; this.quietSince = Date.now(); } };
+    run.then(settle, settle);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async performNow(lines: Line[], opts: { speed?: number }, gen: number): Promise<void> {
+    await this.ready;
+    const speed = opts.speed ?? 1.1;
+    const bar = this.deck.barSeconds();
+
+    // kick off synthesis for every line right away (worker processes them in order)
+    const clips = lines.map((l) => {
+      const style = l.style ?? 'rap';
+      const cast = style === 'hook' ? this.hookVoice : style === 'croon' ? this.croonVoice : this.defaultVoice;
+      const v = l.voice && this.allows(l.voice) ? l.voice : cast;
+      const tweak = this.tweakOf(v);
+      if (l.melody?.trim()) {
+        const s = this.singLine(l, v, bar / 4);
+        return { main: s.clip, dbl: undefined, style, sungBars: s.bars, tweak, dblTweak: tweak };
+      }
+      // a pitched voice is spoken slower by as much as it will be played faster: same length
+      const spoken = (voice: string) => {
+        const t = this.tweakOf(voice);
+        return this.synth(l.text, voice, (speed * t.speed) / semitones(t.pitch));
+      };
+      const second = style === 'hook' ? (v === this.hookVoice ? this.defaultVoice : this.hookVoice)
+        : style === 'croon' && l.harmony ? (v === this.harmonyVoice ? this.croonVoice : this.harmonyVoice)
+        : undefined;
+      return { main: spoken(v), dbl: second ? spoken(second) : undefined, style, sungBars: 0, tweak, dblTweak: this.tweakOf(second ?? v) };
+    });
+
+    let cursor = 0; // frame where the previous line ends
+    for (let i = 0; i < lines.length; i++) {
+      const { main, dbl, style, sungBars, tweak, dblTweak } = clips[i];
+      const clip = await main;
+      if (gen !== this.abortGen) return;
+      const pitch = sungBars ? 1 : semitones(tweak.pitch);
+      // fit to bars: speed up to 25% to squeeze into fewer bars (sung lines are already on the grid)
+      let dur = clip.audio.length / clip.rate / pitch;
+      let bars = sungBars || Math.max(1, Math.ceil(dur / bar - 0.05));
+      let rate = 1;
+      const tight = Math.ceil(dur / 1.25 / bar - 0.05);
+      if (!sungBars && tight < bars) { bars = Math.max(1, tight); rate = Math.min(1.25, dur / (bars * bar * 0.97)); }
+      if (rate < 1) rate = 1;
+
+      // land on the next bar line after both "now" and the previous line
+      let start = this.deck.nextBarFrame();
+      while (start < cursor) start += Math.round(bar * SR);
+      const croon = style === 'croon';
+      const lofi = style === 'whisper' ? 0.6 : croon ? 0.08 : 0.3;
+      const gain = style === 'whisper' ? 0.6 : croon ? 0.9 : 1;
+      const pan = style === 'hook' || (croon && dbl) || clip.harmony ? 0.38 : 0.5;
+      const grit = (x: number, t: VoiceTweak) => Math.min(1, x * t.grit);
+      const v = makeSampleVoice(clip.audio, clip.rate, start, { rate: rate * pitch, lofi: grit(lofi, tweak), gain: gain * tweak.level, pan });
+      this.deck.engine.add(v);
+      if (clip.harmony) {
+        this.deck.engine.add(makeSampleVoice(clip.harmony, clip.rate, start + 240, { lofi: grit(lofi + 0.05, tweak), gain: gain * 0.55 * tweak.level, pan: 0.66 }));
+      }
+      if (dbl) {
+        const c2 = await dbl;
+        const second = { rate: rate * semitones(dblTweak.pitch), lofi: grit(croon ? 0.12 : 0.5, dblTweak), gain: (croon ? 0.5 : 0.7) * dblTweak.level, pan: croon ? 0.64 : 0.68 };
+        this.deck.engine.add(makeSampleVoice(c2.audio, c2.rate, start + (croon ? 480 : 240), second));
+      }
+      cursor = start + Math.round(bars * bar * SR);
+      // announce the line when it actually starts sounding
+      const delayMs = Math.max(0, ((start - this.deck.engine.frame) / SR) * 1000);
+      setTimeout(() => {
+        if (gen === this.abortGen) this.emit({ type: 'line', text: lines[i].text, index: i, total: lines.length, bars });
+      }, delayMs);
+    }
+    const endMs = Math.max(0, ((cursor - this.deck.engine.frame) / SR) * 1000);
+    await new Promise((r) => setTimeout(r, endMs));
+    if (gen === this.abortGen) this.emit({ type: 'done' });
+  }
+}
