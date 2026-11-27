@@ -200,7 +200,7 @@ export class SettingsPage {
       { id: 'mood', label: 'mood', hint: 'focus: binaural beats, noise, a deep voice (ctrl+t)',
         pick: { value: s.mood, step: (d) => store.set('mood', MOODS[(MOODS.indexOf(store.now.mood) + d + MOODS.length) % MOODS.length]) } },
       sw('lullaby', 'lullaby', 'long wrap-ups get sung softly (ctrl+l)'),
-      sw('study', 'study mode', 'during lessons: quiet music, calm screen, captions'),
+      sw('study', 'study mode', 'during lessons: focus sounds and voice, calm screen'),
       sw('hype', 'hype man', 'ad-libs over every phase; in focus, quiet spoken cues'),
       { id: 'h-crew', label: 'crew (small models)', head: true },
       sw('band', 'house band', 'writes the loop of every phase'),

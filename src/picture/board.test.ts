@@ -65,6 +65,8 @@ test('each sentence acts as it starts, and a step begins where the earlier ones 
     locate: async () => {},
     show: async (_slide, caption, state) => { log.push(`show ${caption.split(' · ')[0]} n=${state?.vars.n} hidden=${state?.hidden.length}`); },
     act: (action) => log.push(`act ${action.lit?.[0]}`),
+    pose: () => {},
+    script: () => {},
     speak: async (lines, started) => lines.forEach((l, i) => { log.push(`say ${l.text.split(' ')[0]}`); started(i); }),
     hush: () => {},
     ask: async () => answers.shift()!,
@@ -80,6 +82,31 @@ test('each sentence acts as it starts, and a step begins where the earlier ones 
     'show 4/4 n=100 hidden=1',
     'show 3/4 n=4 hidden=1',
   ]);
+});
+
+test('a sentence heard again finds the picture as it stood before it', async () => {
+  const posed: string[] = [];
+  let control: ((c: 'repeat' | 'previous') => void) | undefined;
+  const room: Classroom = {
+    locate: async () => {},
+    show: async () => {},
+    act: () => {},
+    pose: (state) => posed.push(state.lit.join()),
+    script: (s) => { control = s.control; },
+    speak: async (lines, started) => lines.forEach((_, i) => started(i)),
+    hush: () => {},
+    ask: async () => {
+      posed.length = 0;
+      control!('repeat');
+      control!('previous');
+      return 'stop';
+    },
+  };
+  const parts = ['line', 'half', 'graph'];
+  const say = parts.map((id) => ({ text: id, do: { lit: [id] } }));
+  await new Lesson('t', [{ say, picture: { title: 'p', scene: integral } }]).play(room);
+  // "again" on the last sentence, then "back": each time the picture shows what the earlier ones lit
+  assert.deepEqual(posed, ['half', 'line']);
 });
 
 test('a sentence cannot act without a picture, or on something that is not in it', async () => {

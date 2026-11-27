@@ -12,6 +12,8 @@ function room(answers: (string | null)[]) {
     locate: async (slide) => { if ('file' in slide && slide.file === 'missing') throw new Error('no such file'); },
     show: async (slide) => { shown.push(slide && ('file' in slide ? slide.file : `${slide.title} ${'reveal' in slide ? slide.reveal : undefined}`)); },
     act: () => {},
+    pose: () => {},
+    script: () => {},
     speak: async (lines) => { said.push(lines.map((l) => l.text).join(' / ')); },
     hush: () => {},
     ask: async (_q, choices) => {

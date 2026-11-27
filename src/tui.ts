@@ -22,6 +22,7 @@ import { Transcript } from './transcript.ts';
 import { copyToClipboard } from './clipboard.ts';
 import type { PictureBoard, Region } from './picture/board.ts';
 import { trailRows, type Trail } from './trail.ts';
+import { scriptRows, type Control, type Script } from './narration.ts';
 import type { Mood } from './settings.ts';
 
 const ESC = '\x1b[';
@@ -97,6 +98,8 @@ export class TUI {
   study = false;
   /** the map of the lesson in progress: it stays above whatever is shown */
   trail?: Trail;
+  /** the text of the lesson step: it stays under whatever is shown */
+  script?: Script;
   /** the buttons of the bar under the header */
   buttons: () => Button[] = () => [];
   /** the settings page (ctrl+o): replaces everything between the buttons and the prompt */
@@ -335,6 +338,7 @@ export class TUI {
     }
     if (k.t === 'esc') return this.onInterrupt();
     if (k.t === 'tab') return this.onToggleMute();
+    if (this.scriptKey(k)) return;
     const m = this.mode;
     if (m.kind === 'permission') {
       if (k.t !== 'char') return;
@@ -358,6 +362,48 @@ export class TUI {
       return;
     }
     this.editor.handle(k);
+  }
+
+  /** During a lesson step, with nothing typed: space and the arrows move through its sentences. */
+  private scriptKey(k: Key): boolean {
+    const control = this.script?.control;
+    if (!control || this.mode.kind !== 'choice' || this.mode.read || !this.editor.empty) return false;
+    const c: Control | undefined = k.t === 'char' && k.s === ' ' ? 'toggle'
+      : k.t === 'left' ? 'previous' : k.t === 'down' ? 'repeat' : k.t === 'right' ? 'next' : undefined;
+    if (c) control(c);
+    return !!c;
+  }
+
+  /** The step's sentences, the spoken one lit, under a row of controls. All of it can be clicked. */
+  private drawScript(script: Script, y: number, w: number, hgt: number, accent: string): string[] {
+    const { control, state, at } = script;
+    const bar = new Strip(this.zones, y).put(' ').put('TEXT', `${bold}${accent}`).put('  ');
+    bar.put(`sentence ${at + 1}/${script.sentences.length}`, dim);
+    if (state === 'paused') bar.put('  paused', `${bold}${fg([255, 200, 60])}`);
+    if (control) {
+      const button = (key: string, label: string, c: Control) => {
+        const click = () => control(c);
+        bar.put('   ').put(` ${key} `, inv, { click }).put(` ${label}`, '', { click });
+      };
+      button('space', state === 'speaking' ? 'pause' : 'play', 'toggle');
+      button('←', 'back', 'previous');
+      button('↓', 'again', 'repeat');
+      button('→', 'skip', 'next');
+    }
+    const view = scriptRows(script, w - 6, hgt - 1);
+    const rows = [bar.out];
+    view.rows.forEach((row, i) => {
+      const here = row.sentence === at;
+      const edge = (i === 0 && view.above) || (i === view.rows.length - 1 && view.below);
+      const sign = here ? `${bold}${accent}▌${reset}` : edge ? `${dim}${i ? '↓' : '↑'}${reset}` : ' ';
+      // said: plain; still to come: dim, but there to be read
+      const style = here ? `${bold}${fg([255, 255, 255])}` : row.sentence !== undefined && row.sentence < at ? fg([200, 200, 210]) : fg([130, 130, 145]);
+      const to = row.sentence;
+      if (control && to !== undefined) this.zones.add({ x: 0, y: y + rows.length, w, h: 1, click: () => control({ to }) });
+      rows.push(` ${sign}  ${style}${row.text}${reset}`);
+    });
+    while (rows.length < hgt) rows.push('');
+    return rows;
   }
 
   /** Answer a question, from the keyboard or a click (a click on a stale frame does nothing). */
@@ -473,12 +519,23 @@ export class TUI {
       // in study mode the lines are captions in the transcript: it takes the lyrics' rows and grows
       const read = this.mode.kind === 'choice' ? this.mode.read : undefined;
       if (this.trail && !read) rows.push(...this.drawTrail(this.trail, w, fg(hsl(hue))));
-      const avail = h - rows.length - footerH - (this.study ? 0 : lyricH);
+      // a lesson step's own text takes the lyrics' rows too
+      const script = read ? undefined : this.script;
+      const lyrics = !this.study && !script;
+      const avail = h - rows.length - footerH - (lyrics ? lyricH : 0);
       const picture = this.picture?.open && !read && !this.diff?.open ? this.picture : undefined;
       const diffOpen = !!this.diff?.open || !!read || !!picture;
       const logRows = this.study ? Math.max(6, Math.round(avail * 0.3)) : 4;
-      const visH = diffOpen ? Math.max(5, avail - logRows) : Math.max(3, Math.floor(avail * 0.5));
-      const logH = Math.max(1, avail - visH);
+      let visH = diffOpen ? Math.max(5, avail - logRows) : Math.max(3, Math.floor(avail * 0.5));
+      let scriptH = 0;
+      if (script) {
+        // all of the text if it can be had: the board keeps a good share, the transcript a few rows
+        const board = diffOpen ? Math.max(5, Math.floor(avail * 0.4)) : 3;
+        const wanted = scriptRows(script, w - 6, Infinity).total + 1;
+        scriptH = Math.max(4, Math.min(wanted, avail - board - 3));
+        visH = Math.max(diffOpen ? 5 : 3, avail - scriptH - 3);
+      }
+      const logH = Math.max(1, avail - visH - scriptH);
 
       if (read) {
         this.zones.add({ x: 0, y: rows.length, w, h: visH, wheel: (d) => this.scrollReader(read, d * 3) });
@@ -493,8 +550,10 @@ export class TUI {
         rows.push(...this.diff!.render(w, visH, fg(hsl(hue))).slice(0, visH));
       } else rows.push(...this.drawVisual(w, visH, t, lvl));
 
+      if (script) rows.push(...this.drawScript(script, rows.length, w, scriptH, fg(hsl(hue))));
+
       // lyrics
-      if (!this.study) {
+      if (lyrics) {
         const age = (Date.now() - this.lyric.at) / 1000;
         const glow = Math.max(0, 1 - age / 6);
         rows.push('');

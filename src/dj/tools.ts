@@ -8,6 +8,7 @@ import { Evolver } from '../music/evolve.ts';
 import { FONTS } from '../fonts.ts';
 import { SKETCH_WIDTH, type Shown, type Sketch, type Spot } from '../board.ts';
 import { Lesson, completeSketches, isPicture, mapStep, readCode, validate, type Classroom, type Draft, type ReadCode } from '../lesson.ts';
+import type { Script } from '../narration.ts';
 import type { Action, Scene, State } from '../picture/scene.ts';
 import type { Trail } from '../trail.ts';
 
@@ -38,6 +39,9 @@ export interface Stage {
   /** Put a picture on the screen, in a given state. */
   showPicture(scene: Scene, state: State, caption?: string): void;
   actPicture(action: Action): void;
+  posePicture(state: State): void;
+  /** The text of the lesson step, kept on screen. */
+  showScript(script: Script): void;
   /** Throw if the terminal can't show pictures, or if this one can't be drawn. */
   checkPicture(scene: Scene, states: State[]): Promise<void>;
   /** A lesson is on (or over): the music follows, and study mode with it. */
@@ -96,7 +100,11 @@ const actionSchema = z.object({
 });
 
 const stepSchema = z.object({
-  say: z.array(lineSchema.extend({ do: actionSchema.optional().describe('What happens on the picture as this sentence starts') })).min(1).max(8).describe('What the voice says. Short plain sentences.'),
+  say: z.array(z.object({
+    text: z.string().describe('One complete sentence, about 12 to 25 words, that still makes sense if the one before was missed. Pronounceable words only.'),
+    voice: lineSchema.shape.voice,
+    do: actionSchema.optional().describe('What happens on the picture as this sentence starts'),
+  })).min(1).max(8).describe('What the voice says, and what is written on screen: 3 to 6 linked sentences, the last one summing up the step.'),
   picture: z.object({
     title: z.string().min(1).max(30).describe('Name of the picture'),
     scene: sceneSchema.optional().describe('What is in it. Omit to continue an earlier picture with this title, as the steps before left it.'),
@@ -152,7 +160,9 @@ export function djServer(deck: Deck, mc: MC, stage: Stage) {
       await stage.showCode(file, spot, caption);
     },
     act: (action) => stage.actPicture(action),
-    speak: (lines, started) => mc.perform(lines, { started }),
+    pose: (state) => stage.posePicture(state),
+    script: (script) => stage.showScript(script),
+    speak: (lines, started, next) => mc.perform(lines, { started, next, lesson: true }),
     hush: () => mc.stop(),
     ask: (question, choices) => stage.askHuman(question, choices),
   };
@@ -339,7 +349,7 @@ Spotlight small blocks (about 1 to 15 lines). The tool does not return the file'
 A new lesson needs a goal and the reason for its order: they open it, as a map with the steps' captions. Most concrete first: the problem, then the solution, then how it is built. One new idea per step.
 A step shows code (a spotlight on a project file), a picture, or a sketch (a drawing in characters).
 A picture is real graphics: you name objects (formula, text, plot with curves and rectangles, diagram of boxes and arrows, table, code) and variables, the program lays them out: drawings on the left, formulas and text on the right; with no text, drawings sit side by side (stacked if a row of more than 3 boxes needs the width). Each spoken line can carry "do" (show, hide, lit, set), applied as that line starts: light what you are talking about, every sentence. Later steps name the same title without a scene to continue it. For software, put a "code" object beside a "diagram" and light the lines and the box together. Keep a picture to 2 or 3 objects so everything stays readable. The goal and the current stop stay on screen above it. In a terminal without pictures, use a sketch: to build one up, send its lines once, then name it again with a larger \`reveal\` and move the spotlight. Use only characters one cell wide (Unicode maths and box drawing are fine, no emoji) and check that your columns line up.
-Each step is ONE idea: 1 to 4 short spoken lines, usually with a small spotlight (1 to 15 lines) on the code they talk about. Send the whole lesson (about 3 to 10 steps) in one call, and add a \`check\` every few steps.
+Each step is ONE idea: 3 to 6 spoken sentences, usually with a small spotlight (1 to 15 lines) on the code they talk about. Write for a listener who can miss a word: complete sentences joined to each other ("because", "so", "which means"), the name of a thing again rather than "it" or "this", and a last sentence that sums the step up. The short lines of songs are wrong here. The voice is slow and breathes after each sentence, the step's text stays written on screen, and the human pauses and repeats sentences without you. Send the whole lesson (about 3 to 10 steps) in one call, and add a \`check\` every few steps.
 The human drives with one key: next / back / again are handled instantly, without you. The call returns when the lesson ends or when the human needs you: "simpler", "deeper", a typed question, or a wrong answer.
 Then react by calling teach again: at "replace" swaps the current step for your new ones (simpler, or another angle after a wrong answer); at "after" inserts steps after the current one (deeper, or answering a question), and the rest of the lesson follows. Call with neither title nor steps to resume where you left off.
 Steps added "after" are a detour: keep it to 1 or 2 steps with no new terms. Detours don't stack: a new one drops what was left of the previous one.

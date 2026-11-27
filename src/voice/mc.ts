@@ -32,6 +32,13 @@ export type MCEvent =
 type Clip = { audio: Float32Array; rate: number; harmony?: Float32Array };
 const semitones = (n: number) => Math.pow(2, n / 12);
 
+/** Speaking speed of lessons: a bit under normal. */
+export const LESSON_SPEED = 0.92;
+/** Silence after each sentence of a lesson, seconds. */
+export const BREATH_SEC = 1;
+/** Lesson sentences kept after synthesis, so hearing one again is instant. */
+const RECITED = 80;
+
 export class MC {
   private worker: Worker;
   private nextId = 1;
@@ -135,17 +142,77 @@ export class MC {
   get idle() { return this.pending === 0; }
 
   /** Perform lines on the beat, after anything already queued. Resolves once the last line has finished sounding.
-   *  `filler`: background ad-libs; dropped the moment a real performance arrives. */
-  perform(lines: Line[], opts: { speed?: number; filler?: boolean; started?: (index: number) => void } = {}): Promise<void> {
+   *  `filler`: background ad-libs; dropped the moment a real performance arrives.
+   *  `lesson`: no beat to keep: one clear voice at an easy pace, with a breath after each sentence.
+   *  `next` (lessons): what will probably be said after this, synthesized early so it starts at once. */
+  perform(lines: Line[], opts: { speed?: number; filler?: boolean; lesson?: boolean; next?: Line[]; started?: (index: number) => void } = {}): Promise<void> {
     if (!opts.filler && this.fillerOnly && this.pending) this.stop();
     this.fillerOnly = !!opts.filler && (this.pending === 0 || this.fillerOnly);
     const gen = this.abortGen;
     this.pending++;
-    const run = this.queue.then(() => (gen === this.abortGen ? this.performNow(lines, opts, gen) : undefined));
+    const now = () => (opts.lesson ? this.reciteNow(lines, opts, gen) : this.performNow(lines, opts, gen));
+    const run = this.queue.then(() => (gen === this.abortGen ? now() : undefined));
     const settle = () => { if (--this.pending === 0) { this.fillerOnly = false; this.quietSince = Date.now(); } };
     run.then(settle, settle);
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  private recited = new Map<string, Promise<Clip>>();
+
+  private recall(text: string, voice: string, speed: number): Promise<Clip> {
+    const key = `${voice}|${speed}|${text}`;
+    let clip = this.recited.get(key);
+    if (!clip) {
+      clip = this.synth(text, voice, speed);
+      clip.catch(() => this.recited.delete(key));
+      this.recited.set(key, clip);
+      if (this.recited.size > RECITED) this.recited.delete(this.recited.keys().next().value!);
+    }
+    return clip;
+  }
+
+  /** A lesson: sentences are never squeezed, bent onto the bar grid or dirtied. */
+  private async reciteNow(lines: Line[], opts: { next?: Line[]; started?: (index: number) => void }, gen: number): Promise<void> {
+    await this.ready;
+    const engine = this.deck.engine;
+    const request = (l: Line) => {
+      // in focus the one deep voice speaks, at its natural pitch: lowering it blurs the words
+      const voice = this.deck.mood === 'focus' ? this.focusVoice : l.voice && this.allows(l.voice) ? l.voice : this.defaultVoice;
+      const tweak = this.tweakOf(voice);
+      const pitch = semitones(tweak.pitch);
+      return { clip: this.recall(l.text, voice, (LESSON_SPEED * tweak.speed) / pitch), pitch, level: tweak.level };
+    };
+
+    let free = 0; // frame from which the next sentence may start
+    let end = 0; // frame where the last one stops
+    for (let i = 0; i < lines.length; i++) {
+      if (gen !== this.abortGen) return;
+      const now = request(lines[i]);
+      // one sentence ahead, no more: whoever jumps elsewhere doesn't wait behind a whole step
+      if (i + 1 < lines.length) request(lines[i + 1]);
+      const clip = await now.clip;
+      if (gen !== this.abortGen) return;
+      const start = Math.max(engine.frame + Math.round(0.1 * SR), free);
+      const voice = makeSampleVoice(clip.audio, clip.rate, start, { rate: now.pitch, lofi: 0, gain: 0.9 * now.level });
+      engine.add(voice);
+      end = start + voice.length;
+      free = end + Math.round(BREATH_SEC * SR);
+      setTimeout(() => {
+        if (gen !== this.abortGen) return;
+        opts.started?.(i);
+        this.emit({ type: 'line', text: lines[i].text, index: i, total: lines.length, bars: 1 });
+      }, Math.max(0, ((start - engine.frame) / SR) * 1000));
+    }
+    // all of this is synthesized: get ahead on what comes after, while it plays
+    void (async () => {
+      for (const line of opts.next ?? []) {
+        if (gen !== this.abortGen) return;
+        await request(line).clip.catch(() => {});
+      }
+    })();
+    await new Promise((r) => setTimeout(r, Math.max(0, ((end - engine.frame) / SR) * 1000)));
+    if (gen === this.abortGen) this.emit({ type: 'done' });
   }
 
   private async performNow(lines: Line[], opts: { speed?: number; started?: (index: number) => void }, gen: number): Promise<void> {

@@ -12,6 +12,7 @@
 
 import { SKETCH_WIDTH, type Sketch, type Spot } from './board.ts';
 import { CODE_LINES, apply, checkAction, checkScene, start, wrap, type Action, type Scene, type State, type Thing } from './picture/scene.ts';
+import { Narration, type Script } from './narration.ts';
 import type { Trail } from './trail.ts';
 import type { Line } from './voice/mc.ts';
 
@@ -103,8 +104,12 @@ export interface Classroom {
   show(slide: Slide | undefined, caption: string, state?: State, trail?: Trail): Promise<unknown>;
   /** Do something on the picture that is showing. */
   act(action: Action): void;
-  /** `started` is called as each line begins to sound. */
-  speak(lines: Line[], started: (index: number) => void): Promise<unknown>;
+  /** Put the picture that is showing straight into this state. */
+  pose(state: State): void;
+  /** The step's text, to be kept on screen, and where the voice is in it. */
+  script(script: Script): void;
+  /** `started` is called as each line begins to sound; `next` is what will likely be said after. */
+  speak(lines: Line[], started: (index: number) => void, next?: Line[]): Promise<unknown>;
   /** Cut the voice. */
   hush(): void;
   /** Offer choices (one keypress) or a typed reply. null: interrupted. */
@@ -154,6 +159,9 @@ export async function validate(steps: Step[], room: Pick<Classroom, 'locate'>) {
     if (taken) fail(`"${taken}" is a player control, word that choice differently`);
   }
 }
+
+/** Everything the voice says in a step. */
+const linesOf = ({ say, check }: Step): Line[] => (check ? [...say, { text: check.question, style: 'hook' }] : say);
 
 /** A step that counts on the map. */
 const isStop = (s: Step) => !s.detour && !s.map;
@@ -247,15 +255,25 @@ export class Lesson {
       await room.show(slide, `${progress} · ${step.caption ?? this.title}`, state, this.trail);
 
       // the controls are up while the voice is still talking: no need to wait for the end
-      const lines: Line[] = check ? [...step.say, { text: check.question, style: 'hook' }] : step.say;
-      const act = (i: number) => { const action = step.say[i]?.do; if (action) room.act(action); };
-      // without a voice the picture must still get there
-      room.speak(lines, act).catch(() => step.say.forEach((_, i) => act(i)));
+      const lines = linesOf(step);
+      const after = this.steps[this.at + 1];
+      const picture = slide && isPicture(slide);
+      const narration = new Narration(lines, {
+        speak: (some, started) => room.speak(some, started, after && linesOf(after)),
+        hush: () => room.hush(),
+        rewind: (i) => {
+          if (picture) room.pose(step.say.slice(0, i).reduce((s, line) => (line.do ? apply(s, line.do) : s), state!));
+        },
+        act: (i) => { const action = step.say[i]?.do; if (action) room.act(action); },
+        show: (script) => room.script(script),
+      });
+      narration.play();
       const controls = check ? CHECK_CONTROLS : STEP_CONTROLS;
       const reply = await room.ask(
         check ? `${progress} · ${check.question}` : `${progress} · ${this.title}`,
         check ? [...check.choices, ...controls] : controls,
       );
+      narration.close();
       room.hush();
 
       if (reply === null) return { why: 'cancelled' };

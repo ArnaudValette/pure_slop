@@ -107,6 +107,12 @@ export class PictureBoard {
     else this.state = apply(this.state, action);
   }
 
+  /** Jump straight to a state (a sentence is about to be heard again). */
+  pose(state: State) {
+    this.moving = undefined;
+    this.state = state;
+  }
+
   private settle() {
     if (this.moving) this.state = apply(this.moving.from, this.moving.action);
     this.moving = undefined;

@@ -25,6 +25,7 @@ import { CodeBoard, type Sketch, type Spot } from './board.ts';
 import { PictureBoard, showsPictures } from './picture/board.ts';
 import type { Action, Scene, State } from './picture/scene.ts';
 import type { Trail } from './trail.ts';
+import type { Script } from './narration.ts';
 import { CrateDigger } from './music/digger.ts';
 import { HypeMan } from './voice/hype.ts';
 import { HouseBand, BRIEFS, MAIN_PHASES } from './music/band.ts';
@@ -143,10 +144,27 @@ const cast = () => {
   mc.defaultVoice = r.rap; mc.hookVoice = r.hook; mc.croonVoice = r.croon; mc.harmonyVoice = r.harmony; mc.focusVoice = r.focus;
   hype.singVoice = r.hypeSing; hype.rapVoice = r.hypeRap;
 };
+// ── lessons: their own sounds ────────────────────────────────────────────
+/** a lesson is on: it keeps its own music, however long the turn runs */
+let teaching = false;
+/** the human chose a mood during this lesson: theirs plays until it ends */
+let moodPicked = false;
+/** A lesson in study mode borrows the focus mood (sounds and voice); the saved mood is untouched. */
+const applyMood = () => {
+  const mood = teaching && store.now.study && !moodPicked ? 'focus' : store.now.mood;
+  if (deck.mood !== mood) deck.setMood(mood);
+  ui.mood = mood;
+};
+/** The human asks for a mood (button, key, command), a lesson running or not. */
+const pickMood = (mood: Mood) => {
+  moodPicked = teaching;
+  store.set('mood', mood);
+  applyMood();
+};
 /** One setting → the running app, quietly (also how the session starts). */
 const sync: Partial<Record<keyof Settings, () => void>> = {
   // the calm screen filters serve both quiet moods
-  mood: () => { deck.setMood(store.now.mood); ui.mood = store.now.mood; },
+  mood: applyMood,
   lullaby: () => { lullaby.enabled = ui.lullaby = store.now.lullaby; if (!lullaby.enabled) lullaby.cancel(); },
   hype: () => { hype.enabled = guide.enabled = store.now.hype; },
   vj: () => { vj.enabled = store.now.vj; if (!vj.enabled) ui.cue = null; },
@@ -196,19 +214,22 @@ deck.listeners.push((e) => {
 mc.listeners.push((e) => {
   if (e.type !== 'line') return;
   ui.sing(e.text);
-  if (ui.study) ui.log(e.text); // captions: they stay, and scroll back
+  // captions: they stay, and scroll back (a step's sentences are already there, written as it began)
+  if (ui.study && !ui.script?.control) ui.log(e.text);
 });
 
 // ── phase automation ─────────────────────────────────────────────────────
 let turnActive = false;
 let turnStarted = 0;
 let longTimer: NodeJS.Timeout | undefined;
-/** a lesson is on: it keeps its own music, however long the turn runs */
-let teaching = false;
 /** Study mode lasts as long as the lesson, if the human wants it. */
 const applyStudy = () => {
   engine.study = ui.study = teaching && store.now.study;
-  if (!teaching) ui.trail = undefined; // the map goes with the lesson
+  if (!teaching) {
+    moodPicked = false;
+    ui.trail = ui.script = undefined; // the map and the text go with the lesson
+  }
+  applyMood();
 };
 const autoPhase = () => {
   if (teaching) return 'lesson';
@@ -283,6 +304,12 @@ const stage = {
     pictures.show(scene, state, caption);
   },
   actPicture: (action: Action) => pictures.act(action),
+  posePicture: (state: State) => pictures.pose(state),
+  showScript: (script: Script) => {
+    // a new step: its whole text joins the transcript, to be scrolled back later
+    if (ui.study && ui.script?.sentences !== script.sentences) for (const s of script.sentences) ui.log(s);
+    ui.script = script;
+  },
   checkPicture: async (scene: Scene, states: State[]) => {
     if (!showsPictures()) throw new Error('this terminal cannot show pictures (it takes kitty or Ghostty, outside tmux): use a sketch or code instead');
     await pictures.check(scene, states);
@@ -443,9 +470,10 @@ async function djWish(args: string) {
 
 /** A setting changed while playing (button, settings page or slash command). */
 store.onChange = (key) => {
+  if (key === 'mood' && teaching) moodPicked = true;
   sync[key]?.();
   if (key === 'mood') void moodChanged(store.now.mood);
-  else if (key === 'study') { applyStudy(); say(`study mode ${store.now.study ? 'on: lessons play quiet, with captions' : 'off'}`); }
+  else if (key === 'study') { applyStudy(); say(`study mode ${store.now.study ? 'on: lessons play with the focus sounds and voice, on a calm screen' : 'off'}`); }
   else if (key === 'band' && band.enabled) void band.fill();
   else if (key === 'lullaby') ui.log(`\x1b[35m♡ lullaby ${lullaby.enabled ? 'on: long wrap-ups get sung softly' : 'off'}\x1b[0m`);
   else if (key === 'hype') say(`hype man ${hype.enabled ? 'on' : 'off'}`);
@@ -460,6 +488,7 @@ const local: (Command & { run: (args: string, typed: string) => void | Promise<v
     say('commands: ' + ui.commands.map((c) => `/${c.name}`).join(' '));
     say('keys: shift+tab permission mode · enter send · esc interrupt · tab mute · ctrl+s skip vocals · ctrl+o settings · ctrl+l lullaby · ctrl+t mood · ctrl+g diff · ctrl+c quit');
     say('mouse: the buttons, answers and settings are clickable, the wheel scrolls');
+    say('lessons (nothing typed): space pause / play · ← back a sentence · ↓ again · → skip · click a sentence to hear it');
     say('chat text: wheel scrolls · drag selects and copies · double-click a word, triple-click a line · shift+drag for the terminal\'s own selection');
     say('windows (files, diff, prompt): ctrl+w h/j/k/l move, from anywhere · ctrl+w w cycle · esc back to prompt');
     say('files / diff (vim): j k h l 0 $ · gg G :42 · ctrl+d/u ctrl+f/b ctrl+e/y · H M L zz zt zb');
@@ -469,9 +498,9 @@ const local: (Command & { run: (args: string, typed: string) => void | Promise<v
   { name: 'mute', description: 'Mute / unmute the music', source: 'dj', run: () => ui.onToggleMute() },
   { name: 'mood', aliases: ['soft', 'energy', 'focus'], argumentHint: `[${MOODS.join('|')}]`, description: 'Energetic, soft or focus music for the session (ctrl+t)', source: 'dj', run: (a, name) => {
     const asked = /^(hard|loud)$/.test(a) ? 'energetic' : a || (name === 'focus' || name === 'soft' ? name : '');
-    const mood = asked ? MOODS.find((m) => m === asked) : nextMood(store.now.mood);
+    const mood = asked ? MOODS.find((m) => m === asked) : nextMood(deck.mood);
     if (!mood) return say(`mood: ${MOODS.join(', ')}`);
-    store.set('mood', mood);
+    pickMood(mood);
   } },
   { name: 'settings', aliases: ['mixer', 'voices'], argumentHint: `[${TABS.join('|')}]`, description: 'Mixer, voice pool and switches (ctrl+o)', source: 'dj', run: (a) => {
     if (a && !TABS.includes(a as Tab)) return say(`settings: ${TABS.join(', ')}`);
@@ -483,7 +512,7 @@ const local: (Command & { run: (args: string, typed: string) => void | Promise<v
     say(`mouse ${store.now.mouse ? 'on' : 'off'}`);
   } },
   { name: 'lullaby', description: 'Toggle lullaby mode (long wrap-ups get sung softly)', source: 'dj', run: () => ui.onToggleLullaby() },
-  { name: 'study', argumentHint: '[on|off]', description: 'Lessons with quiet music, a calm screen and captions', source: 'dj', run: (a) => {
+  { name: 'study', argumentHint: '[on|off]', description: 'Lessons with the focus sounds and voice, on a calm screen', source: 'dj', run: (a) => {
     if (a && !/^(on|off)$/.test(a)) return say('study: on or off');
     store.set('study', a ? a === 'on' : !store.now.study);
   } },
@@ -667,16 +696,20 @@ ui.onInterrupt = () => { lullaby.cancel(); mc.stop(); ui.dismiss(); q.interrupt(
 ui.onCycleMode = cycleMode;
 ui.onToggleDiff = () => toggleDiff();
 ui.onToggleMute = () => { engine.muted = !engine.muted; ui.muted = engine.muted; };
-ui.onToggleMood = () => store.set('mood', nextMood(store.now.mood));
-ui.onSkipVocals = () => { if (lullaby.active) lullaby.cancel(); else mc.stop(); };
+ui.onToggleMood = () => pickMood(nextMood(deck.mood));
+ui.onSkipVocals = () => {
+  if (lullaby.active) lullaby.cancel();
+  else if (ui.script?.control) ui.script.control('pause'); // in a lesson, silence can be taken back
+  else mc.stop();
+};
 ui.onToggleLullaby = () => store.set('lullaby', !store.now.lullaby);
 ui.onToggleSettings = () => toggleSettings();
 ui.buttons = () => {
   const s = store.now;
   return [
-    { label: '☀ hard', on: s.mood === 'energetic', color: [255, 190, 60], press: () => store.set('mood', 'energetic') },
-    { label: '☾ soft', on: s.mood === 'soft', color: [150, 200, 255], press: () => store.set('mood', 'soft') },
-    { label: '◎ focus', on: s.mood === 'focus', color: [150, 230, 190], press: () => store.set('mood', 'focus') },
+    { label: '☀ hard', on: deck.mood === 'energetic', color: [255, 190, 60], press: () => pickMood('energetic') },
+    { label: '☾ soft', on: deck.mood === 'soft', color: [150, 200, 255], press: () => pickMood('soft') },
+    { label: '◎ focus', on: deck.mood === 'focus', color: [150, 230, 190], press: () => pickMood('focus') },
     { label: '♡ lullaby', on: s.lullaby, color: [255, 150, 200], press: ui.onToggleLullaby },
     { label: '♫ hype', on: s.hype, color: [210, 130, 255], press: () => store.set('hype', !s.hype) },
     { label: ui.muted ? '✕ muted' : '♪ mute', on: ui.muted, color: [255, 100, 100], press: ui.onToggleMute },
