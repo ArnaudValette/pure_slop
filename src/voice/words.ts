@@ -37,5 +37,21 @@ export function wordStarts(ids: number[], durations: ArrayLike<number>, space: n
   });
 }
 
+/** A word with less sound than this can't be sung, and the fade that hides each cut, in samples. */
+const SHORTEST = 2 * FRAME, FADE = 120;
+
+/** A sentence cut where each word starts. A word that got too little sound of its own is left out. */
+export function cutWords(audio: Float32Array, starts: number[]): (Float32Array | undefined)[] {
+  return starts.map((from, i) => {
+    const x = audio.slice(from, starts[i + 1] ?? audio.length);
+    if (x.length < SHORTEST) return undefined;
+    for (let k = 0; k < FADE; k++) {
+      x[k] *= k / FADE;
+      x[x.length - 1 - k] *= k / FADE;
+    }
+    return x;
+  });
+}
+
 /** The model plays every symbol for a whole number of frames, one at least. */
 export const frames = (duration: number) => Math.max(1, Math.round(Number(duration)));

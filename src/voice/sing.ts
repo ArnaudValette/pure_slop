@@ -1,7 +1,7 @@
 // The Singer: turns a spoken word into a sung note.
 //
-// Kokoro can only speak. To make it sing, every word of a sung line is synthesized on its own,
-// then re-pitched and re-timed with TD-PSOLA (time-domain pitch-synchronous overlap-add):
+// Kokoro can only speak. To make it sing, a sung line is spoken once and cut into its words,
+// then each word is re-pitched and re-timed with TD-PSOLA (time-domain pitch-synchronous overlap-add):
 //   1. pitch analysis: normalized autocorrelation every 5 ms → voiced/unvoiced + period;
 //   2. pitch marks: one per glottal period in voiced runs (on the waveform peak), every 5 ms elsewhere;
 //   3. synthesis: grains (two periods, Hann-windowed) taken around the input marks and overlap-added

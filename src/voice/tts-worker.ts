@@ -1,18 +1,34 @@
 // Runs Kokoro TTS off the main thread so the audio loop never stalls.
-// Two jobs: speak a line (one TTS call), or sing a line (one TTS call per word, re-pitched with PSOLA).
+// Two jobs: speak a line, or sing it (one sentence cut into words, each re-pitched with PSOLA).
+// Either way a line costs one TTS call.
 import { parentPort } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { singWord, trim } from './sing.ts';
-import { FRAME, frames, wordStarts } from './words.ts';
+import { FRAME, cutWords, frames, wordStarts } from './words.ts';
 
 const origWarn = console.warn;
 console.warn = () => {};
 const { KokoroTTS } = await import('kokoro-js');
-const { env } = await import('@huggingface/transformers');
+const { env, StyleTextToSpeech2Model, AutoTokenizer } = await import('@huggingface/transformers');
 env.cacheDir = fileURLToPath(new URL('../../.cache/hf', import.meta.url));
 
 // the "timestamped" export also says how long each symbol lasts: that is where word times come from
-const tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX-timestamped', { dtype: 'fp32', device: 'cpu' });
+const MODEL = 'onnx-community/Kokoro-82M-v1.0-ONNX-timestamped';
+// loaded by hand: KokoroTTS.from_pretrained has no way to pass session options.
+// fp32 on purpose: the smaller exports save some memory but are no faster on a processor, q8 much slower
+const [loaded, loadedTokenizer] = await Promise.all([
+  StyleTextToSpeech2Model.from_pretrained(MODEL, {
+    dtype: 'fp32', device: 'cpu',
+    // Two threads that sleep when there is nothing to do. The processor is shared with the music, and
+    // measured on 8 logical cores while the app ran, more threads and busy waiting cost far more.
+    session_options: {
+      intraOpNumThreads: 2, interOpNumThreads: 1,
+      extra: { session: { intra_op: { allow_spinning: '0' }, inter_op: { allow_spinning: '0' } } },
+    },
+  }),
+  AutoTokenizer.from_pretrained(MODEL),
+]);
+const tts = new KokoroTTS(loaded as any, loadedTokenizer as any);
 console.warn = origWarn;
 
 // kokoro-js returns the sound only: listen in on what goes into the model and what comes out of it
@@ -71,7 +87,7 @@ async function say(text: string, voice: string, speed: number) {
 }
 
 /** A sentence, with the second where each of its written words starts (none if that can't be told). */
-async function sayTimed(text: string, voice: string, speed: number) {
+async function sayTimed(text: string, voice: string, speed: number): Promise<{ audio: Float32Array; rate: number; words?: number[] }> {
   const r = await say(text, voice, speed);
   const heard = { ids, durations };
   const total = Array.from(heard.durations ?? [], frames).reduce((a, b) => a + b, 0);
@@ -82,25 +98,45 @@ async function sayTimed(text: string, voice: string, speed: number) {
   return { ...r, words: wordStarts(heard.ids, heard.durations, SPACE, each).map((sample) => sample / r.rate) };
 }
 
-// Spoken words for singing, kept across lines: a chorus comes back for free.
-// (Each Kokoro call costs ~0.45 s whatever its length, so words are the expensive part.)
+// What gets sung is kept: a chorus comes back for free.
+const lines = new Map<string, (Float32Array | undefined)[]>();
 const words = new Map<string, Float32Array>();
-const WORD_CACHE = 600;
+const LINE_CACHE = 80, WORD_CACHE = 200;
 let rate = 24000;
 
+function keep<T>(cache: Map<string, T>, key: string, value: T, size: number) {
+  cache.set(key, value);
+  if (cache.size > size) cache.delete(cache.keys().next().value!);
+  return value;
+}
+
+/** The words of a line, cut out of one spoken sentence (a hole where a word can't be cut out). */
+async function cutLine(text: string[], voice: string, speed: number) {
+  // a pause after every word, so each is said in full and the cut falls in silence
+  const sentence = `${text.join(', ')}.`;
+  const key = `${voice}|${speed}|${sentence.toLowerCase()}`;
+  const known = lines.get(key);
+  if (known) return known;
+  const r = await sayTimed(sentence, voice, speed);
+  rate = r.rate;
+  const starts = r.words?.map((second) => Math.round(second * r.rate)) ?? [];
+  return keep(lines, key, starts.length === text.length ? cutWords(r.audio, starts) : [], LINE_CACHE);
+}
+
+/** One word said on its own: the fallback, at the price of a whole TTS call. */
+async function sayWord(word: string, voice: string, speed: number) {
+  const key = `${voice}|${speed}|${word.toLowerCase()}`;
+  const known = words.get(key);
+  if (known) return known;
+  const r = await say(word, voice, speed);
+  rate = r.rate;
+  return keep(words, key, r.audio, WORD_CACHE);
+}
+
 async function sing(m: Extract<Req, { kind: 'sing' }>) {
+  const cut = await cutLine(m.words.map((w) => w.text), m.voice, m.speed);
   const parts: { w: SungWord; x: Float32Array }[] = [];
-  for (const w of m.words) {
-    const key = `${m.voice}|${m.speed}|${w.text.toLowerCase()}`;
-    let x = words.get(key);
-    if (!x) {
-      const r = await say(w.text, m.voice, m.speed);
-      rate = r.rate; x = r.audio;
-      words.set(key, x);
-      if (words.size > WORD_CACHE) words.delete(words.keys().next().value!);
-    }
-    parts.push({ w, x });
-  }
+  for (const [i, w] of m.words.entries()) parts.push({ w, x: cut[i] ?? await sayWord(w.text, m.voice, m.speed) });
   const n = Math.ceil(m.length * rate);
   const main = new Float32Array(n);
   const harm = m.words.some((w) => w.harmony?.length) ? new Float32Array(n) : undefined;

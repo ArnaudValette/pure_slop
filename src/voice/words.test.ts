@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FRAME, wordStarts } from './words.ts';
+import { FRAME, cutWords, wordStarts } from './words.ts';
 
 const SPACE = 16;
 /** Spoken words given as symbol counts; every symbol lasts 2 frames, pads and spaces 1. */
@@ -45,4 +45,20 @@ test('durations are rounded as the model rounds them, never to nothing', () => {
 
 test('nothing to say, nothing to time', () => {
   assert.deepEqual(wordStarts([0, 0], [1, 1], SPACE, [0]), []);
+});
+
+test('a sentence is cut where its words start, with faded edges', () => {
+  const audio = new Float32Array(10 * FRAME).fill(1);
+  const [first, second] = cutWords(audio, [FRAME, 4 * FRAME]);
+  assert.equal(first!.length, 3 * FRAME);
+  assert.equal(second!.length, 6 * FRAME, 'the last word runs to the end');
+  assert.equal(first![0], 0);
+  assert.equal(first![first!.length - 1], 0);
+  assert.equal(first![FRAME], 1);
+  assert.equal(audio[FRAME], 1, 'the sentence itself is left alone');
+});
+
+test('a word with next to no sound of its own is left out', () => {
+  const cut = cutWords(new Float32Array(10 * FRAME), [0, 4 * FRAME, 4 * FRAME, 9 * FRAME]);
+  assert.deepEqual(cut.map((x) => x?.length), [4 * FRAME, undefined, 5 * FRAME, undefined]);
 });

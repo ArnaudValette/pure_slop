@@ -85,7 +85,7 @@ Keep lines short (5 to 12 words) so they sit in a bar. Styles: "rap" (default, t
 "whisper" (quiet aside). Without a melody the voice speaks/raps: lean on rhythm, repetition and rhyme.
 **It can really sing**: give a line a \`melody\` (one note per word, "e4 g4 a4:2", beats summing to 4 or 8) and it is
 re-pitched on the notes, in time (add \`key\` + \`harmony\` for a second voice a third below). Mix both: rap the verse,
-sing the hook. Write melodies in the key of the playing loop. Sung lines cost ~0.6 s of synthesis per word, so keep them short.
+sing the hook. Write melodies in the key of the playing loop. A sung line has to be synthesized before it is heard, so keep it short.
 Write words the TTS can pronounce: spell out symbols ("dot", "slash"), avoid code syntax and long identifiers in lyrics.
 Put precise identifiers in a \`visual\` instead, while the voice says what they mean.
 
